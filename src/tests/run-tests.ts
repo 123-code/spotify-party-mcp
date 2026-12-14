@@ -164,14 +164,16 @@ async function testStdioMcpEndToEnd(): Promise<void> {
     );
     assert.equal(steered.status, 'party_steered');
 
-    // 6b. Trigger live mid-song DJ FX & preview transition
-    const fxRes = parseToolJson(
-      await client.callTool({
-        name: 'trigger_dj_effect',
-        arguments: { effect: 'bass_drop', bars: 4 },
-      }),
-    );
-    assert.equal(fxRes.status, 'effect_triggered');
+    // 6b. Trigger live mid-song DJ FX stunts (festival drop, CDJ loop roll, airhorn, spinback) & preview transition
+    for (const stunt of ['bass_drop', 'beat_loop_roll', 'airhorn', 'vinyl_spinback', 'dub_siren'] as const) {
+      const fxRes = parseToolJson(
+        await client.callTool({
+          name: 'trigger_dj_effect',
+          arguments: { effect: stunt, bars: 2 },
+        }),
+      );
+      assert.equal(fxRes.status, 'effect_triggered');
+    }
 
     const fxStatus = parseToolJson(
       await client.callTool({

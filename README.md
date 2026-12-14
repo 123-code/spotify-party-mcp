@@ -101,7 +101,7 @@ Add the printed `https://<tunnel>.trycloudflare.com/mcp` URL (with the Bearer to
 | `preview_transition` | Jumps straight to 3s before any transition (`startAMs - 3s`) so you audition just the blend |
 | `steer_live_party` | Mid-party vibe shift: locks current track and re-sequences + re-mixes all upcoming tracks & FX |
 | `insert_track_next` | Searches a song request, inserts it right after the playing song, and mixes transitions in & out |
-| `trigger_dj_effect` | Fires an immediate beat-synced mid-song DJ stunt (`bass_drop`, `filter_sweep`, `telephone_megaphone`, `beat_gate`, `pump_bounce`, `club_boost`, `reset_clean`) |
+| `trigger_dj_effect` | Fires an immediate beat-synced mid-song DJ stunt (`bass_drop` w/ WebAudio riser + 909 snare roll + 808 boom, `beat_loop_roll` 1ms CDJ live vocal repeat, `airhorn` w/ ping-pong delay, `vinyl_spinback` wheel-up rewind, `dub_siren`, `filter_sweep`, `telephone_megaphone`, `beat_gate`, `pump_bounce`, `club_boost`, `reset_clean`) |
 | `set_party_fx_autopilot` | Enables autonomous mid-song beat-synced DJ effects (`off`, `club`, `hype`, `insane`) |
 | `get_party_fx_status` | Reads active mid-song FX autopilot state, detected BPM, 6-band EQ dB curve, and trigger count |
 | `get_now_playing` | Reads current track, timestamp, remaining time, and up-next track |
