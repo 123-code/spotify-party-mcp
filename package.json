@@ -1,0 +1,30 @@
+{
+  "name": "spotify-party-mcp",
+  "version": "0.1.0",
+  "description": "Universal MCP server that lets any AI chat control Spotify Desktop's native Mix (Remix) transitions and live-DJ playlists",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "spotify-party-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/index.js",
+    "start:mock": "node dist/index.js --mock",
+    "start:http": "node dist/index.js --http",
+    "start:http:mock": "node dist/index.js --http --mock",
+    "test": "npm run build && node dist/tests/run-tests.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
