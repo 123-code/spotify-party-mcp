@@ -1,0 +1,44 @@
+import type {
+  HealthStatus,
+  MixStats,
+  NowPlayingState,
+  PlaylistDetails,
+  PlaylistSummary,
+  SavedTransition,
+  SearchTrackResult,
+  TrackWithMixData,
+  TransitionCandidate,
+} from '../types.js';
+
+export interface SpotifyBridge {
+  health(): Promise<HealthStatus>;
+  listPlaylists(query?: string): Promise<PlaylistSummary[]>;
+  getPlaylistTracks(playlistUri: string): Promise<PlaylistDetails>;
+  clonePlaylist(sourceUri: string, newName: string, orderedTrackUris?: string[]): Promise<string>;
+  reorderPlaylist(playlistUri: string, orderedTrackUids: string[]): Promise<TrackWithMixData[]>;
+  addTracksToPlaylist(
+    playlistUri: string,
+    trackUris: string[],
+    insertAfterUid?: string,
+  ): Promise<TrackWithMixData[]>;
+  searchTracks(query: string, limit?: number): Promise<SearchTrackResult[]>;
+  setMixMode(playlistUri: string, enabled: boolean): Promise<boolean>;
+  getTransitionCandidates(
+    pairs: Array<{ aUri: string; bUri: string; speedA?: number; speedB?: number }>,
+  ): Promise<Map<string, TransitionCandidate[]>>;
+  saveCustomTransition(
+    playlistUri: string,
+    fromRow: { uri: string; uid: string; speed?: number },
+    toRow: { uri: string; uid: string; speed?: number },
+    candidate: TransitionCandidate,
+    presetRank?: number,
+  ): Promise<SavedTransition>;
+  resetTransition(playlistUri: string, fromRow: { uri: string; uid: string }): Promise<void>;
+  getMixStats(playlistUri: string): Promise<MixStats>;
+  playPlaylist(playlistUri: string, startTrackUid?: string): Promise<NowPlayingState>;
+  playbackControl(
+    action: 'play' | 'pause' | 'next' | 'previous' | 'seek',
+    positionMs?: number,
+  ): Promise<NowPlayingState>;
+  getNowPlaying(): Promise<NowPlayingState>;
+}
