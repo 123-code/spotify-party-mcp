@@ -77,8 +77,12 @@ async function testStdioMcpEndToEnd(): Promise<void> {
       'start_party',
       'get_transition_candidates',
       'set_track_transition',
+      'preview_transition',
       'steer_live_party',
       'insert_track_next',
+      'trigger_dj_effect',
+      'set_party_fx_autopilot',
+      'get_party_fx_status',
       'get_now_playing',
       'playback_control',
     ]) {
@@ -147,17 +151,44 @@ async function testStdioMcpEndToEnd(): Promise<void> {
     );
     assert.equal(edited.status, 'transition_updated');
 
-    // 6. Steer live party mid-set
+    // 6. Steer live party mid-set into insane_club + insane FX autopilot
     const steered = parseToolJson(
       await client.callTool({
         name: 'steer_live_party',
         arguments: {
           energy_arc: 'peak',
-          transition_style: 'tight_drop',
+          transition_style: 'insane_club',
+          fx_autopilot: 'insane',
         },
       }),
     );
     assert.equal(steered.status, 'party_steered');
+
+    // 6b. Trigger live mid-song DJ FX & preview transition
+    const fxRes = parseToolJson(
+      await client.callTool({
+        name: 'trigger_dj_effect',
+        arguments: { effect: 'bass_drop', bars: 4 },
+      }),
+    );
+    assert.equal(fxRes.status, 'effect_triggered');
+
+    const fxStatus = parseToolJson(
+      await client.callTool({
+        name: 'get_party_fx_status',
+        arguments: {},
+      }),
+    );
+    assert.equal(fxStatus.autopilotEnabled, true);
+    assert.equal(fxStatus.intensity, 'insane');
+
+    const previewed = parseToolJson(
+      await client.callTool({
+        name: 'preview_transition',
+        arguments: { playlist_uri: activePlaylist.uri, transition_number: 1 },
+      }),
+    );
+    assert.equal(previewed.status, 'previewing_transition');
 
     // 7. Insert song request next & verify mixed transitions
     const inserted = parseToolJson(
