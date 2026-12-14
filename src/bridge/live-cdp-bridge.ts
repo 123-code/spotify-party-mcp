@@ -15,9 +15,99 @@ import { CdpClient } from './cdp-client.js';
 import type { SpotifyBridge } from './interface.js';
 
 /**
+ * Shared JS snippet injected into Spotify's `xpui` page over CDP.
+ * Works on BOTH stock unpatched Spotify Desktop (by resolving the React Platform Context
+ * registry on `#main`) AND Spicetify-patched Spotify (`globalThis.Spicetify.Platform`).
+ */
+const RESOLVE_SPOTIFY_RUNTIME_SNIPPET = `
+const getSpotifyRuntime = () => {
+  const sp = globalThis.Spicetify;
+  if (sp?.Platform?.PlaylistAPI && sp?.Platform?.PlaylistMixingAPI && sp?.Platform?.RootlistAPI) {
+    return {
+      mode: 'spicetify',
+      platform: null,
+      PlaylistAPI: sp.Platform.PlaylistAPI,
+      PlaylistMixingAPI: sp.Platform.PlaylistMixingAPI,
+      RootlistAPI: sp.Platform.RootlistAPI,
+      PlayerAPI: sp.Platform.PlayerAPI,
+      MetadataExtensions:
+        sp.Platform.PlaylistAPI?._metadataExtensionsAPI ??
+        sp.Platform.RecentsAPI?.metadataExtensionsAPI ??
+        sp.Platform.PlaylistMixingAPI?._metadataExtensionsAPI ??
+        null,
+      CosmosAsync: sp.CosmosAsync ?? null,
+      LegacyPlayer: sp.Player ?? null,
+    };
+  }
+
+  let platform = globalThis.__spotifyPartyPlatform;
+  if (!platform || typeof platform.getRegistry !== 'function') {
+    const root = document.getElementById('main') || document.body.firstElementChild;
+    const fk = root ? Object.keys(root).find((k) => k.startsWith('__reactContainer') || k.startsWith('__reactFiber')) : null;
+    if (!root || !fk) {
+      throw new Error('Could not locate Spotify React root container (#main). Make sure Spotify Desktop has finished loading.');
+    }
+    const visited = new Set();
+    const queue = [root[fk]];
+    let steps = 0;
+    while (queue.length && steps < 8000) {
+      steps++;
+      const node = queue.shift();
+      if (!node || typeof node !== 'object' || visited.has(node)) continue;
+      visited.add(node);
+      const val = node.memoizedProps?.value;
+      if (val && typeof val === 'object' && typeof val.getRegistry === 'function' && typeof val.getSession === 'function') {
+        platform = val;
+        globalThis.__spotifyPartyPlatform = platform;
+        break;
+      }
+      if (node.current) queue.push(node.current);
+      if (node.child) queue.push(node.child);
+      if (node.sibling) queue.push(node.sibling);
+    }
+  }
+
+  if (!platform) {
+    throw new Error('Spotify Platform context not found in React tree. Ensure you are signed into Spotify Desktop.');
+  }
+
+  const registry = platform.getRegistry();
+  const resolveService = (name) => {
+    const map = registry?._map;
+    if (!map || typeof map.entries !== 'function') return null;
+    for (const [sym, entry] of map.entries()) {
+      if (sym?.description === name && entry?.instance) return entry.instance;
+    }
+    return null;
+  };
+
+  const PlaylistAPI = resolveService('PlaylistAPI');
+  const PlaylistMixingAPI = resolveService('PlaylistMixingAPI');
+  const RootlistAPI = resolveService('RootlistAPI');
+  const PlayerAPI = resolveService('PlayerAPI');
+  const MetadataExtensions =
+    resolveService('MetadataExtensions') ??
+    PlaylistAPI?._metadataExtensionsAPI ??
+    PlaylistMixingAPI?._metadataExtensionsAPI ??
+    null;
+
+  return {
+    mode: 'stock-cdp',
+    platform,
+    PlaylistAPI,
+    PlaylistMixingAPI,
+    RootlistAPI,
+    PlayerAPI,
+    MetadataExtensions,
+    CosmosAsync: null,
+    LegacyPlayer: null,
+  };
+};
+`;
+
+/**
  * Live Spotify Desktop bridge over Chrome DevTools Protocol (CDP).
- * All undocumented `Spicetify.Platform.*` calls are intentionally isolated here
- * so if a future Spotify Desktop update renames an internal method, only this file changes.
+ * Works directly on stock Spotify Desktop (no Spicetify patching required) as well as Spicetify.
  */
 export class LiveCdpSpotifyBridge implements SpotifyBridge {
   private readonly cdp: CdpClient;
@@ -29,22 +119,28 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
   async health(): Promise<HealthStatus> {
     try {
       const info = await this.cdp.evaluate<{
+        runtimeMode: string;
+        version: string | null;
+        username: string | null;
         spicetifyReady: boolean;
         mixingApiReady: boolean;
         playlistApiReady: boolean;
         playerApiReady: boolean;
       }>(`
-        const sp = globalThis.Spicetify;
-        const p = sp?.Platform;
+        ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+        const rt = getSpotifyRuntime();
         return {
-          spicetifyReady: Boolean(sp && p),
-          mixingApiReady: Boolean(p?.PlaylistMixingAPI && typeof p.PlaylistMixingAPI.setMixState === 'function'),
-          playlistApiReady: Boolean(p?.PlaylistAPI && typeof p.PlaylistAPI.getContents === 'function'),
-          playerApiReady: Boolean(p?.PlayerAPI && sp?.Player),
+          runtimeMode: rt.mode,
+          version: rt.platform?.version ?? null,
+          username: rt.platform?.username ?? null,
+          spicetifyReady: Boolean(rt.PlaylistAPI && rt.RootlistAPI),
+          mixingApiReady: Boolean(rt.PlaylistMixingAPI && typeof rt.PlaylistMixingAPI.setMixState === 'function'),
+          playlistApiReady: Boolean(rt.PlaylistAPI && typeof rt.PlaylistAPI.getContents === 'function'),
+          playerApiReady: Boolean(rt.PlayerAPI && typeof rt.PlayerAPI.play === 'function'),
         };
       `);
 
-      const ready = info.spicetifyReady && info.mixingApiReady && info.playlistApiReady;
+      const ready = info.spicetifyReady && info.mixingApiReady && info.playlistApiReady && info.playerApiReady;
       return {
         mode: 'live',
         connected: true,
@@ -52,8 +148,8 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
         spicetifyReady: info.spicetifyReady,
         mixingApiReady: info.mixingApiReady,
         message: ready
-          ? 'Connected to Spotify Desktop with Spicetify and native PlaylistMixingAPI ready.'
-          : 'Connected to Spotify Desktop CDP, but Spicetify or PlaylistMixingAPI is not ready. Ensure Spotify Premium is active and Spicetify is applied.',
+          ? `Connected to Spotify Desktop (${info.version ?? 'live'}, user: ${info.username ?? 'active'}, bridge: ${info.runtimeMode}) with native PlaylistMixingAPI ready.`
+          : `Connected to Spotify Desktop CDP (${info.runtimeMode}), but PlaylistMixingAPI is not ready. Ensure Spotify Premium is active.`,
       };
     } catch (err) {
       return {
@@ -70,7 +166,9 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
   async listPlaylists(query?: string): Promise<PlaylistSummary[]> {
     const raw = await this.cdp.evaluate<PlaylistSummary[], { query?: string }>(
       `
-      const root = await Spicetify.Platform.RootlistAPI.getContents();
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { RootlistAPI } = getSpotifyRuntime();
+      const root = await RootlistAPI.getContents();
       const out = [];
       const walk = (entries = [], folder = '') => {
         for (const entry of entries) {
@@ -118,22 +216,29 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
       { uri: string }
     >(
       `
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { PlaylistAPI, MetadataExtensions } = getSpotifyRuntime();
       const AUDIO_ATTRIBUTES_V2 = 222;
-      const meta = await Spicetify.Platform.PlaylistAPI.getMetadata(input.uri);
-      const contents = await Spicetify.Platform.PlaylistAPI.getContents(input.uri);
-      const items = contents?.items ?? [];
+      const meta = await PlaylistAPI.getMetadata(input.uri);
 
-      const extApi =
-        Spicetify.Platform.PlaylistAPI?._metadataExtensionsAPI ??
-        Spicetify.Platform.RecentsAPI?.metadataExtensionsAPI ??
-        Spicetify.Platform.PlaylistMixingAPI?._metadataExtensionsAPI;
+      // Fetch all items (paginate if playlist has more items than one page)
+      let items = [];
+      const firstPage = await PlaylistAPI.getContents(input.uri, { offset: 0, limit: 500 });
+      items = firstPage?.items ?? [];
+      const totalLength = firstPage?.totalLength ?? items.length;
+      while (items.length < totalLength && items.length < 2000) {
+        const nextPage = await PlaylistAPI.getContents(input.uri, { offset: items.length, limit: 500 });
+        const batch = nextPage?.items ?? [];
+        if (!batch.length) break;
+        items = items.concat(batch);
+      }
 
       const attrMap = new Map();
-      if (extApi && typeof extApi.fetch === 'function') {
+      if (MetadataExtensions && typeof MetadataExtensions.fetch === 'function') {
         const trackUris = [...new Set(items.map((it) => it.uri).filter((u) => typeof u === 'string' && u.startsWith('spotify:track:')))];
         for (let i = 0; i < trackUris.length; i += 100) {
           const batch = trackUris.slice(i, i + 100);
-          const resp = await extApi.fetch(...batch.map((u) => [u, AUDIO_ATTRIBUTES_V2]));
+          const resp = await MetadataExtensions.fetch(...batch.map((u) => [u, AUDIO_ATTRIBUTES_V2]));
           for (const u of batch) {
             const data = resp?.[u]?.[AUDIO_ATTRIBUTES_V2];
             if (data && typeof data === 'object') attrMap.set(u, data);
@@ -180,6 +285,7 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
       };
       `,
       { uri: playlistUri },
+      30_000,
     );
 
     return {
@@ -194,39 +300,44 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
   async clonePlaylist(sourceUri: string, newName: string, orderedTrackUris?: string[]): Promise<string> {
     return this.cdp.evaluate<string, { sourceUri: string; newName: string; orderedTrackUris?: string[] }>(
       `
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { RootlistAPI, PlaylistAPI } = getSpotifyRuntime();
       let uris = input.orderedTrackUris;
       if (!uris) {
-        const contents = await Spicetify.Platform.PlaylistAPI.getContents(input.sourceUri);
+        const contents = await PlaylistAPI.getContents(input.sourceUri, { offset: 0, limit: 500 });
         uris = (contents?.items ?? []).map((it) => it.uri).filter(Boolean);
       }
 
-      const created = await Spicetify.Platform.RootlistAPI.createPlaylist(input.newName, { after: input.sourceUri });
+      const created = await RootlistAPI.createPlaylist(input.newName, { after: input.sourceUri });
       const newUri = typeof created === 'string' ? created : created?.uri;
       if (!newUri) throw new Error('Spotify RootlistAPI.createPlaylist did not return a URI');
 
       for (let i = 0; i < uris.length; i += 100) {
         const batch = uris.slice(i, i + 100);
-        await Spicetify.Platform.PlaylistAPI.add(newUri, batch, { after: 'end' });
+        await PlaylistAPI.add(newUri, batch, { after: 'end' });
       }
-      if (typeof Spicetify.Platform.PlaylistAPI.resync === 'function') {
-        await Spicetify.Platform.PlaylistAPI.resync(newUri).catch(() => undefined);
+      if (typeof PlaylistAPI.resync === 'function') {
+        await PlaylistAPI.resync(newUri).catch(() => undefined);
       }
+      // Give client a moment to materialize row UIDs
+      await new Promise((r) => setTimeout(r, 600));
       return newUri;
       `,
       { sourceUri, newName, orderedTrackUris },
-      30_000,
+      35_000,
     );
   }
 
   async reorderPlaylist(playlistUri: string, orderedTrackUids: string[]): Promise<TrackWithMixData[]> {
     await this.cdp.evaluate<void, { uri: string; targetUids: string[] }>(
       `
-      const api = Spicetify.Platform.PlaylistAPI;
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { PlaylistAPI: api } = getSpotifyRuntime();
       const delay = (ms) => new Promise((r) => setTimeout(r, ms));
       const sameUids = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
       const readUids = async () => {
-        const c = await api.getContents(input.uri);
+        const c = await api.getContents(input.uri, { offset: 0, limit: 500 });
         return (c?.items ?? []).map((it) => it.uid);
       };
 
@@ -312,7 +423,8 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
   ): Promise<TrackWithMixData[]> {
     await this.cdp.evaluate<void, { uri: string; trackUris: string[]; insertAfterUid?: string }>(
       `
-      const api = Spicetify.Platform.PlaylistAPI;
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { PlaylistAPI: api } = getSpotifyRuntime();
       if (input.insertAfterUid) {
         await api.add(input.uri, input.trackUris, { after: { uid: input.insertAfterUid } }).catch(async () => {
           await api.add(input.uri, input.trackUris, { after: 'end' });
@@ -323,6 +435,7 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
       if (typeof api.resync === 'function') {
         await api.resync(input.uri).catch(() => undefined);
       }
+      await new Promise((r) => setTimeout(r, 400));
       `,
       { uri: playlistUri, trackUris, insertAfterUid },
     );
@@ -343,19 +456,27 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
       { query: string; limit: number }
     >(
       `
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const rt = getSpotifyRuntime();
       const AUDIO_ATTRIBUTES_V2 = 222;
       const url = 'https://api.spotify.com/v1/search?type=track&limit=' + encodeURIComponent(String(input.limit)) + '&q=' + encodeURIComponent(input.query);
-      const data = await Spicetify.CosmosAsync.get(url);
+
+      let data;
+      if (rt.CosmosAsync) {
+        data = await rt.CosmosAsync.get(url);
+      } else {
+        const session = rt.platform?.getSession?.();
+        const token = session?.accessToken;
+        if (!token) throw new Error('Spotify session accessToken unavailable for track search');
+        const resp = await fetch(url, { headers: { Authorization: 'Bearer ' + token } });
+        if (!resp.ok) throw new Error('Spotify search HTTP ' + resp.status);
+        data = await resp.json();
+      }
       const items = data?.tracks?.items ?? [];
 
-      const extApi =
-        Spicetify.Platform.PlaylistAPI?._metadataExtensionsAPI ??
-        Spicetify.Platform.RecentsAPI?.metadataExtensionsAPI ??
-        Spicetify.Platform.PlaylistMixingAPI?._metadataExtensionsAPI;
-
       const attrMap = new Map();
-      if (extApi && typeof extApi.fetch === 'function' && items.length > 0) {
-        const resp = await extApi.fetch(...items.map((it) => [it.uri, AUDIO_ATTRIBUTES_V2])).catch(() => ({}));
+      if (rt.MetadataExtensions && typeof rt.MetadataExtensions.fetch === 'function' && items.length > 0) {
+        const resp = await rt.MetadataExtensions.fetch(...items.map((it) => [it.uri, AUDIO_ATTRIBUTES_V2])).catch(() => ({}));
         for (const it of items) {
           const a = resp?.[it.uri]?.[AUDIO_ATTRIBUTES_V2];
           if (a && typeof a === 'object') attrMap.set(it.uri, a);
@@ -387,8 +508,8 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
   async setMixMode(playlistUri: string, enabled: boolean): Promise<boolean> {
     return this.cdp.evaluate<boolean, { uri: string; enabled: boolean }>(
       `
-      const mixing = Spicetify.Platform.PlaylistMixingAPI;
-      const playlist = Spicetify.Platform.PlaylistAPI;
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { PlaylistMixingAPI: mixing, PlaylistAPI: playlist } = getSpotifyRuntime();
       const check = async () => {
         const meta = await playlist.getMetadata(input.uri);
         const attrs = meta?.formatListData?.attributes;
@@ -398,7 +519,7 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
       if ((await check()) === input.enabled) return input.enabled;
       await mixing.setMixState(input.uri, input.enabled);
 
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < 12; i++) {
         if ((await check()) === input.enabled) return input.enabled;
         await playlist.resync?.(input.uri).catch(() => undefined);
         await new Promise((r) => setTimeout(r, 450));
@@ -420,7 +541,9 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
       { pairs: Array<{ aUri: string; bUri: string; speedA: number; speedB: number }> }
     >(
       `
-      const client = Spicetify.Platform.PlaylistMixingAPI?._automixClient;
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { PlaylistMixingAPI } = getSpotifyRuntime();
+      const client = PlaylistMixingAPI?._automixClient;
       if (!client || typeof client.getComputedTransitions !== 'function') {
         throw new Error('PlaylistMixingAPI._automixClient.getComputedTransitions is unavailable');
       }
@@ -478,7 +601,8 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
       }
     >(
       `
-      const api = Spicetify.Platform.PlaylistMixingAPI;
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { PlaylistMixingAPI: api } = getSpotifyRuntime();
       const speeds = { itemSpeedA: input.fromRow.speed, itemSpeedB: input.toRow.speed };
       const auto = await api.getAutoTransitionForTrackPair(input.fromRow.uri, input.toRow.uri, speeds).catch(() => null);
       const stored = await api
@@ -541,7 +665,9 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
   async resetTransition(playlistUri: string, fromRow: { uri: string; uid: string }): Promise<void> {
     await this.cdp.evaluate<void, { playlistUri: string; uid: string }>(
       `
-      await Spicetify.Platform.PlaylistMixingAPI.setTransitionForTrack(input.playlistUri, input.uid, undefined);
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { PlaylistMixingAPI } = getSpotifyRuntime();
+      await PlaylistMixingAPI.setTransitionForTrack(input.playlistUri, input.uid, undefined);
       `,
       { playlistUri, uid: fromRow.uid },
     );
@@ -550,8 +676,9 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
   async getMixStats(playlistUri: string): Promise<MixStats> {
     return this.cdp.evaluate<MixStats, { uri: string }>(
       `
-      const api = Spicetify.Platform.PlaylistMixingAPI;
-      const contents = await Spicetify.Platform.PlaylistAPI.getContents(input.uri);
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { PlaylistMixingAPI: api, PlaylistAPI } = getSpotifyRuntime();
+      const contents = await PlaylistAPI.getContents(input.uri, { offset: 0, limit: 500 });
       const items = contents?.items ?? [];
 
       const itemSpeed = (item) => {
@@ -617,9 +744,25 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
   async playPlaylist(playlistUri: string, startTrackUid?: string): Promise<NowPlayingState> {
     await this.cdp.evaluate<void, { uri: string; startTrackUid?: string }>(
       `
-      const opts = input.startTrackUid ? { skipTo: { uid: input.startTrackUid } } : {};
-      await Spicetify.Platform.PlayerAPI.play({ uri: input.uri }, {}, opts);
-      await new Promise((r) => setTimeout(r, 350));
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { PlayerAPI, platform } = getSpotifyRuntime();
+      // Navigate Spotify UI to the party playlist so the user can view the Mix transitions live
+      const playlistId = input.uri.startsWith('spotify:playlist:') ? input.uri.split(':').pop() : null;
+      if (playlistId && typeof platform?.getHistory === 'function') {
+        platform.getHistory()?.push?.('/playlist/' + playlistId);
+      }
+      // Turn off shuffle so programmed sequential Mix transitions play in exact order
+      if (typeof PlayerAPI.setShuffle === 'function') {
+        await PlayerAPI.setShuffle(false).catch(() => undefined);
+      }
+      const opts = input.startTrackUid ? { skipTo: { uid: input.startTrackUid } } : { skipTo: { index: 0 } };
+      await PlayerAPI.play({ uri: input.uri }, { featureIdentifier: 'playlist' }, opts);
+      // Poll briefly until Spotify updates playback context to the party playlist
+      for (let i = 0; i < 15; i++) {
+        const s = PlayerAPI.getState?.();
+        if (s?.context?.uri === input.uri && s?.item) break;
+        await new Promise((r) => setTimeout(r, 200));
+      }
       `,
       { uri: playlistUri, startTrackUid },
     );
@@ -632,17 +775,26 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
   ): Promise<NowPlayingState> {
     await this.cdp.evaluate<void, { action: string; positionMs?: number }>(
       `
-      const player = Spicetify.Player;
-      switch (input.action) {
-        case 'play': player.play(); break;
-        case 'pause': player.pause(); break;
-        case 'next': player.next(); break;
-        case 'previous': player.back(); break;
-        case 'seek':
-          if (typeof input.positionMs === 'number') player.seek(input.positionMs);
-          break;
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { PlayerAPI, LegacyPlayer } = getSpotifyRuntime();
+      if (LegacyPlayer) {
+        switch (input.action) {
+          case 'play': LegacyPlayer.play(); break;
+          case 'pause': LegacyPlayer.pause(); break;
+          case 'next': LegacyPlayer.next(); break;
+          case 'previous': LegacyPlayer.back(); break;
+          case 'seek': if (typeof input.positionMs === 'number') LegacyPlayer.seek(input.positionMs); break;
+        }
+      } else if (PlayerAPI) {
+        switch (input.action) {
+          case 'play': await PlayerAPI.resume(); break;
+          case 'pause': await PlayerAPI.pause(); break;
+          case 'next': await PlayerAPI.skipToNext(); break;
+          case 'previous': await PlayerAPI.skipToPrevious(); break;
+          case 'seek': if (typeof input.positionMs === 'number') await PlayerAPI.seekTo(input.positionMs); break;
+        }
       }
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 350));
       `,
       { action, positionMs },
     );
@@ -651,23 +803,36 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
 
   async getNowPlaying(): Promise<NowPlayingState> {
     return this.cdp.evaluate<NowPlayingState>(`
-      const data = Spicetify.Player?.data;
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { PlayerAPI, LegacyPlayer } = getSpotifyRuntime();
+      const data = LegacyPlayer?.data ?? PlayerAPI?.getState?.();
       const item = data?.item;
-      const positionMs = Spicetify.Player?.getProgress?.() ?? data?.positionAsOfTimestamp ?? 0;
-      const durationMs = Spicetify.Player?.getDuration?.() ?? item?.duration?.milliseconds ?? 0;
-      const contextUri = data?.context?.uri ?? null;
+
+      let positionMs = 0;
+      if (LegacyPlayer?.getProgress) {
+        positionMs = LegacyPlayer.getProgress();
+      } else if (typeof data?.positionAsOfTimestamp === 'number') {
+        const elapsed = data.isPaused ? 0 : Math.max(0, Date.now() - (data.timestamp ?? Date.now()));
+        positionMs = data.positionAsOfTimestamp + elapsed;
+      }
+
+      const durationMs =
+        LegacyPlayer?.getDuration?.() ??
+        (typeof data?.duration === 'number' ? data.duration : (item?.duration?.milliseconds ?? 0)) ??
+        0;
+      const contextUri = data?.context?.uri || null;
       const next = data?.nextItems?.[0] ?? null;
 
       return {
-        isPlaying: Boolean(Spicetify.Player?.isPlaying?.() ?? !data?.isPaused),
+        isPlaying: Boolean(LegacyPlayer?.isPlaying ? LegacyPlayer.isPlaying() : (item && !data?.isPaused)),
         contextUri,
         trackUri: item?.uri ?? null,
         trackUid: item?.uid ?? null,
         trackName: item?.name ?? null,
         artists: Array.isArray(item?.artists) ? item.artists.map((a) => a.name).filter(Boolean) : [],
-        positionMs,
+        positionMs: Math.min(durationMs || positionMs, Math.max(0, Math.round(positionMs))),
         durationMs,
-        remainingMs: Math.max(0, durationMs - positionMs),
+        remainingMs: Math.max(0, durationMs - Math.round(positionMs)),
         currentIndex: typeof data?.index?.itemIndex === 'number' ? data.index.itemIndex : null,
         nextTrack: next
           ? {

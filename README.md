@@ -43,16 +43,15 @@ npm run start:http:mock
 
 ## Going Live With Spotify Desktop (macOS)
 
+**No Spicetify patching required!** `spotify-party-mcp` resolves Spotify's internal `PlaylistMixingAPI` directly from stock Spotify Desktop over Chrome DevTools Protocol (and also works if you already use Spicetify).
+
 1. Install **Spotify Desktop** (requires Spotify Premium for the Mix feature) and sign in once.
-2. Run the one-time Spicetify + DevTools setup script:
-   ```bash
-   ./scripts/setup-mac.sh
-   ```
-3. Launch Spotify Desktop in background DJ bridge mode:
+2. Launch Spotify Desktop in background DJ bridge mode:
    ```bash
    ./scripts/launch-spotify-dj.sh
    ```
-4. Connect your preferred AI chat below and verify with `check_spotify_status`.
+   *(Optional: if you want Spicetify themes/DevTools menu too, you can also run `./scripts/setup-mac.sh`.)*
+3. Connect your preferred AI chat below and verify with `check_spotify_status`.
 
 ---
 
