@@ -1,7 +1,10 @@
 import type {
+  DjEffectName,
+  FxAutopilotIntensity,
   HealthStatus,
   MixStats,
   NowPlayingState,
+  PartyFxStatus,
   PlaylistDetails,
   PlaylistSummary,
   SavedTransition,
@@ -31,14 +34,27 @@ export interface SpotifyBridge {
     fromRow: { uri: string; uid: string; speed?: number },
     toRow: { uri: string; uid: string; speed?: number },
     candidate: TransitionCandidate,
-    presetRank?: number,
+    options?: { presetRank?: number; overridePresetId?: number },
   ): Promise<SavedTransition>;
   resetTransition(playlistUri: string, fromRow: { uri: string; uid: string }): Promise<void>;
   getMixStats(playlistUri: string): Promise<MixStats>;
   playPlaylist(playlistUri: string, startTrackUid?: string): Promise<NowPlayingState>;
+  previewTransition(
+    playlistUri: string,
+    fromRow: { uri: string; uid: string },
+    toRow: { uri: string; uid: string },
+  ): Promise<NowPlayingState>;
   playbackControl(
     action: 'play' | 'pause' | 'next' | 'previous' | 'seek',
     positionMs?: number,
   ): Promise<NowPlayingState>;
   getNowPlaying(): Promise<NowPlayingState>;
+
+  // Live Mid-Song DJ FX Engine
+  triggerDjEffect(effect: DjEffectName, bars?: number): Promise<PartyFxStatus>;
+  setPartyFxAutopilot(
+    intensity: FxAutopilotIntensity,
+    options?: { playlistUri?: string; clubBoost?: boolean },
+  ): Promise<PartyFxStatus>;
+  getPartyFxStatus(): Promise<PartyFxStatus>;
 }

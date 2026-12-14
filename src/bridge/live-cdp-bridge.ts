@@ -1,9 +1,12 @@
 import { asCamelotCode } from '../dj/camelot.js';
-import { pairKey } from '../dj/planner.js';
+import { labelForPresetId, pairKey } from '../dj/planner.js';
 import type {
+  DjEffectName,
+  FxAutopilotIntensity,
   HealthStatus,
   MixStats,
   NowPlayingState,
+  PartyFxStatus,
   PlaylistDetails,
   PlaylistSummary,
   SavedTransition,
@@ -14,22 +17,19 @@ import type {
 import { CdpClient } from './cdp-client.js';
 import type { SpotifyBridge } from './interface.js';
 
-/**
- * Shared JS snippet injected into Spotify's `xpui` page over CDP.
- * Works on BOTH stock unpatched Spotify Desktop (by resolving the React Platform Context
- * registry on `#main`) AND Spicetify-patched Spotify (`globalThis.Spicetify.Platform`).
- */
 const RESOLVE_SPOTIFY_RUNTIME_SNIPPET = `
 const getSpotifyRuntime = () => {
   const sp = globalThis.Spicetify;
   if (sp?.Platform?.PlaylistAPI && sp?.Platform?.PlaylistMixingAPI && sp?.Platform?.RootlistAPI) {
     return {
       mode: 'spicetify',
-      platform: null,
+      platform: sp.Platform,
       PlaylistAPI: sp.Platform.PlaylistAPI,
       PlaylistMixingAPI: sp.Platform.PlaylistMixingAPI,
       RootlistAPI: sp.Platform.RootlistAPI,
       PlayerAPI: sp.Platform.PlayerAPI,
+      PlaybackAPI: sp.Platform.PlaybackAPI ?? null,
+      EqualizerAPI: sp.Platform.EqualizerAPI ?? null,
       MetadataExtensions:
         sp.Platform.PlaylistAPI?._metadataExtensionsAPI ??
         sp.Platform.RecentsAPI?.metadataExtensionsAPI ??
@@ -85,6 +85,8 @@ const getSpotifyRuntime = () => {
   const PlaylistMixingAPI = resolveService('PlaylistMixingAPI');
   const RootlistAPI = resolveService('RootlistAPI');
   const PlayerAPI = resolveService('PlayerAPI');
+  const PlaybackAPI = resolveService('PlaybackAPI');
+  const EqualizerAPI = platform.getEqualizerAPI?.() ?? resolveService('EqualizerAPI');
   const MetadataExtensions =
     resolveService('MetadataExtensions') ??
     PlaylistAPI?._metadataExtensionsAPI ??
@@ -98,6 +100,8 @@ const getSpotifyRuntime = () => {
     PlaylistMixingAPI,
     RootlistAPI,
     PlayerAPI,
+    PlaybackAPI,
+    EqualizerAPI,
     MetadataExtensions,
     CosmosAsync: null,
     LegacyPlayer: null,
@@ -106,9 +110,418 @@ const getSpotifyRuntime = () => {
 `;
 
 /**
- * Live Spotify Desktop bridge over Chrome DevTools Protocol (CDP).
- * Works directly on stock Spotify Desktop (no Spicetify patching required) as well as Spicetify.
+ * In-client Beat-Synced Mid-Song DJ FX Engine installed onto `globalThis.__spotifyPartyFx`.
+ * Runs directly inside Spotify's Chromium process for 0-1ms atomic 6-band DSP EQ sweeps
+ * and rhythmic beat-gated volume envelopes, while yielding cleanly around native transitions.
  */
+const ENSURE_PARTY_FX_ENGINE_SNIPPET = `
+${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+const ensurePartyFxEngine = async () => {
+  const rt = getSpotifyRuntime();
+  if (globalThis.__spotifyPartyFx && globalThis.__spotifyPartyFx.version === 2) {
+    return globalThis.__spotifyPartyFx;
+  }
+  // Clean up any older engine timer
+  if (globalThis.__spotifyPartyFx?.stopAll) {
+    await globalThis.__spotifyPartyFx.stopAll().catch(() => undefined);
+  }
+
+  const eq = rt.EqualizerAPI;
+  const playback = rt.PlaybackAPI;
+  const player = rt.PlayerAPI;
+  const metaExt = rt.MetadataExtensions;
+  const mixing = rt.PlaylistMixingAPI;
+  const playlistApi = rt.PlaylistAPI;
+
+  if (!eq || !playback || !player) {
+    throw new Error('EqualizerAPI / PlaybackAPI / PlayerAPI unavailable in Spotify runtime');
+  }
+
+  const CLUB_CURVE = [5.0, 3.5, -1.5, 0.5, 2.5, 4.0];
+  const FLAT_CURVE = [0, 0, 0, 0, 0, 0];
+
+  const initialVol = await playback.getVolume().catch(() => 1);
+
+  const fx = {
+    version: 2,
+    autopilotEnabled: false,
+    intensity: 'off',
+    clubBoostEnabled: false,
+    activeEffect: null,
+    effectAbortToken: 0,
+    autopilotTimer: null,
+    bpmCache: new Map(),
+    transitionExitCache: new Map(),
+    currentBpm: null,
+    effectsTriggeredCount: 0,
+    cycleIndex: 0,
+    lastTriggerMs: 0,
+    lastEffect: null,
+    baseVolume: typeof initialVol === 'number' && initialVol > 0.15 ? initialVol : 1,
+    eqBandsDb: { '60Hz': 0, '150Hz': 0, '400Hz': 0, '1kHz': 0, '2.4kHz': 0, '15kHz': 0 },
+  };
+
+  const clampDb = (v) => Math.max(-12, Math.min(12, Number(v.toFixed(2))));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const lerpCurve = (c1, c2, t) => c1.map((v, i) => lerp(v, c2[i], t));
+
+  const setEqCurve = async (bands, enabled = true) => {
+    const [g60, g150, g400, g1k, g2k4, g15k] = bands.map(clampDb);
+    const toRaw = (db) => ({ number: BigInt(Math.round((db / 12) * 0x7fffffff)) });
+    await eq.prefs.set({
+      entries: {
+        'audio.equalizer_v2': { bool: Boolean(enabled) },
+        'audio.equalizer.low_shelf_gain_v2': toRaw(g60),
+        'audio.equalizer.low_peak_gain_v2': toRaw(g150),
+        'audio.equalizer.low_mid_peak_gain_v2': toRaw(g400),
+        'audio.equalizer.high_mid_peak_gain_v2': toRaw(g1k),
+        'audio.equalizer.high_peak_gain_v2': toRaw(g2k4),
+        'audio.equalizer.high_shelf_gain_v2': toRaw(g15k),
+      },
+    });
+    if (Array.isArray(eq.filters)) {
+      const vals = [g60, g150, g400, g1k, g2k4, g15k];
+      eq.filters.forEach((f, idx) => { if (f && idx < 6) f.gain = vals[idx]; });
+    }
+    fx.eqBandsDb = { '60Hz': g60, '150Hz': g150, '400Hz': g400, '1kHz': g1k, '2.4kHz': g2k4, '15kHz': g15k };
+  };
+
+  const setVolRatio = async (ratio) => {
+    const v = Math.max(0.05, Math.min(1, fx.baseVolume * ratio));
+    await playback.setVolume(v).catch(() => undefined);
+  };
+
+  const restoreRestingAudio = async () => {
+    await setVolRatio(1);
+    if (fx.clubBoostEnabled) {
+      await setEqCurve(CLUB_CURVE, true);
+    } else {
+      await setEqCurve(FLAT_CURVE, false);
+    }
+  };
+
+  const getActiveState = () => {
+    const s = player.getState?.();
+    if (!s?.item) return null;
+    const elapsed = s.isPaused ? 0 : Math.max(0, Date.now() - (s.timestamp ?? Date.now()));
+    const posMs = (s.positionAsOfTimestamp ?? 0) + elapsed;
+    const durMs = typeof s.duration === 'number' ? s.duration : (s.item?.duration?.milliseconds ?? 200000);
+    return {
+      isPaused: Boolean(s.isPaused),
+      contextUri: s.context?.uri ?? null,
+      trackUri: s.item.uri,
+      trackUid: s.item.uid ?? null,
+      trackName: s.item.name ?? null,
+      posMs,
+      durMs,
+    };
+  };
+
+  const getTrackBpm = async (trackUri) => {
+    if (!trackUri) return 105;
+    if (fx.bpmCache.has(trackUri)) return fx.bpmCache.get(trackUri);
+    try {
+      const resp = await metaExt?.fetch?.([trackUri, 222]);
+      const bpm = resp?.[trackUri]?.[222]?.bpm;
+      if (typeof bpm === 'number' && bpm > 40 && bpm < 220) {
+        const rounded = Math.round(bpm);
+        fx.bpmCache.set(trackUri, rounded);
+        return rounded;
+      }
+    } catch {}
+    return 105;
+  };
+
+  fx.cachePlaylistExits = async (playlistUri) => {
+    if (!playlistUri || !playlistUri.startsWith('spotify:playlist:')) return;
+    try {
+      const contents = await playlistApi.getContents(playlistUri, { offset: 0, limit: 200 });
+      const items = contents?.items ?? [];
+      for (let i = 0; i < items.length - 1; i++) {
+        const a = items[i], b = items[i + 1];
+        const custom = await mixing.getCustomTransitionForTrackPair(playlistUri, a.uri, b.uri, {
+          trackAUid: a.uid, itemSpeedA: 1, itemSpeedB: 1,
+        }).catch(() => null);
+        const startAMs = custom?.overlap?.startAMs;
+        if (typeof startAMs === 'number' && a.uid) {
+          fx.transitionExitCache.set(a.uid, startAMs);
+        }
+      }
+    } catch {}
+  };
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  fx.runEffect = async (effectName, requestedBars) => {
+    if (effectName === 'reset_clean') {
+      await fx.stopAll();
+      return fx.getStatus();
+    }
+    if (effectName === 'club_boost') {
+      fx.effectAbortToken++;
+      fx.activeEffect = null;
+      fx.clubBoostEnabled = true;
+      await restoreRestingAudio();
+      return fx.getStatus();
+    }
+
+    const token = ++fx.effectAbortToken;
+    const st = getActiveState();
+    const bpm = await getTrackBpm(st?.trackUri);
+    fx.currentBpm = bpm;
+    const beatMs = Math.max(260, Math.min(900, 60000 / bpm));
+
+    // Refresh base volume if no effect was actively dipping volume
+    if (!fx.activeEffect) {
+      const curVol = await playback.getVolume().catch(() => fx.baseVolume);
+      if (typeof curVol === 'number' && curVol > 0.25) fx.baseVolume = curVol;
+    }
+
+    fx.activeEffect = effectName;
+    fx.effectsTriggeredCount++;
+    fx.lastTriggerMs = Date.now();
+    fx.lastEffect = {
+      name: effectName,
+      trackName: st?.trackName ?? null,
+      atIso: new Date().toISOString(),
+    };
+
+    const restCurve = fx.clubBoostEnabled ? CLUB_CURVE : FLAT_CURVE;
+
+    (async () => {
+      try {
+        if (effectName === 'bass_drop') {
+          // 2 bars high-pass tension riser + pre-drop hush -> 2 bars massive sub-bass slam!
+          const buildBeats = Math.max(4, ((requestedBars ?? 4) * 4) / 2);
+          const buildMs = buildBeats * beatMs;
+          const stepMs = 45;
+          const steps = Math.max(8, Math.round(buildMs / stepMs));
+          const highPassTarget = [-12, -12, -5.5, 2.5, 7.5, 10.0];
+
+          for (let i = 0; i <= steps; i++) {
+            if (fx.effectAbortToken !== token) return;
+            const t = i / steps;
+            await setEqCurve(lerpCurve(restCurve, highPassTarget, Math.pow(t, 0.8)), true);
+            if (t > 0.78) {
+              // Dramatic pre-drop tension dip right before the slam
+              const dipT = (t - 0.78) / 0.22;
+              await setVolRatio(1 - dipT * 0.58);
+            }
+            await sleep(stepMs);
+          }
+
+          if (fx.effectAbortToken !== token) return;
+          // BOOM: THE DROP!
+          const slamCurve = [11.0, 8.5, -2.5, 1.0, 4.0, 5.5];
+          await Promise.all([setVolRatio(1), setEqCurve(slamCurve, true)]);
+
+          const holdBeats = Math.max(4, buildBeats);
+          const holdSteps = Math.max(8, Math.round((holdBeats * beatMs) / 60));
+          for (let i = 0; i <= holdSteps; i++) {
+            if (fx.effectAbortToken !== token) return;
+            const t = i / holdSteps;
+            // Hold full chest-rattling slam for first 60%, then glide back to Club PA
+            if (t > 0.6) {
+              await setEqCurve(lerpCurve(slamCurve, restCurve, (t - 0.6) / 0.4), true);
+            }
+            await sleep(60);
+          }
+        } else if (effectName === 'filter_sweep') {
+          // Underwater club-door muffle -> resonant mid sweep -> bright air open!
+          const totalBeats = (requestedBars ?? 2) * 4;
+          const totalMs = totalBeats * beatMs;
+          const stepMs = 40;
+          const steps = Math.max(12, Math.round(totalMs / stepMs));
+          const underwater = [6.5, 4.5, -3.5, -11.5, -12.0, -12.0];
+          const midResonance = [2.0, 1.5, 6.0, 9.0, 5.0, -5.0];
+          const airCrest = [7.5, 5.0, -1.5, 2.0, 6.5, 9.5];
+
+          for (let i = 0; i <= steps; i++) {
+            if (fx.effectAbortToken !== token) return;
+            const t = i / steps;
+            let curve;
+            if (t < 0.45) curve = lerpCurve(underwater, midResonance, t / 0.45);
+            else if (t < 0.85) curve = lerpCurve(midResonance, airCrest, (t - 0.45) / 0.4);
+            else curve = lerpCurve(airCrest, restCurve, (t - 0.85) / 0.15);
+            await setEqCurve(curve, true);
+            await sleep(stepMs);
+          }
+        } else if (effectName === 'telephone_megaphone') {
+          // Reggaeton hype-MC vocal megaphone isolator -> sub-bass slam back in!
+          const totalBeats = (requestedBars ?? 2) * 4;
+          const megaBeats = Math.max(3, totalBeats - 2);
+          const megaphone = [-12.0, -11.0, -1.5, 10.5, 9.0, -11.0];
+          await setEqCurve(megaphone, true);
+          const waitSteps = Math.round((megaBeats * beatMs) / 60);
+          for (let i = 0; i < waitSteps; i++) {
+            if (fx.effectAbortToken !== token) return;
+            await sleep(60);
+          }
+          if (fx.effectAbortToken !== token) return;
+          // Slam bass back in for last 2 beats
+          await setEqCurve([10.0, 7.5, -2.0, 1.5, 3.5, 5.0], true);
+          await sleep(Math.round(2 * beatMs));
+        } else if (effectName === 'beat_gate') {
+          // Beat-locked rhythmic chopper gate (1/2 beat chops accelerating to 1/4 beat roll -> drop!)
+          const totalBeats = (requestedBars ?? 1) * 4;
+          await setEqCurve([3.5, 2.5, -2.0, 2.5, 6.0, 7.0], true);
+          const mainBeats = Math.max(2, totalBeats - 1);
+          const halfBeat = beatMs / 2;
+          for (let b = 0; b < mainBeats; b++) {
+            if (fx.effectAbortToken !== token) return;
+            await setVolRatio(1.0);
+            await sleep(halfBeat * 0.52);
+            if (fx.effectAbortToken !== token) return;
+            await setVolRatio(0.16);
+            await sleep(halfBeat * 0.48);
+            if (fx.effectAbortToken !== token) return;
+            await setVolRatio(0.95);
+            await sleep(halfBeat * 0.52);
+            if (fx.effectAbortToken !== token) return;
+            await setVolRatio(0.16);
+            await sleep(halfBeat * 0.48);
+          }
+          // Final beat 1/4-note snare-roll stutter!
+          const qtr = beatMs / 4;
+          for (let q = 0; q < 4; q++) {
+            if (fx.effectAbortToken !== token) return;
+            await setVolRatio(1.0);
+            await sleep(qtr * 0.5);
+            if (fx.effectAbortToken !== token) return;
+            await setVolRatio(0.14);
+            await sleep(qtr * 0.5);
+          }
+          if (fx.effectAbortToken !== token) return;
+          // Slam back on the downbeat!
+          await Promise.all([setVolRatio(1.0), setEqCurve([9.5, 7.0, -2.0, 1.0, 3.5, 5.0], true)]);
+          await sleep(beatMs * 2);
+        } else if (effectName === 'pump_bounce') {
+          // Heavy sidechain club bounce locked to every beat!
+          const totalBeats = (requestedBars ?? 2) * 4;
+          for (let b = 0; b < totalBeats; b++) {
+            if (fx.effectAbortToken !== token) return;
+            // Sidechain duck right on kick transient, then swell up through the beat
+            await Promise.all([
+              setVolRatio(0.54),
+              setEqCurve([10.5, 8.0, -2.0, 1.0, 3.5, 5.5], true),
+            ]);
+            await sleep(beatMs * 0.24);
+            if (fx.effectAbortToken !== token) return;
+            await setVolRatio(0.82);
+            await sleep(beatMs * 0.26);
+            if (fx.effectAbortToken !== token) return;
+            await Promise.all([
+              setVolRatio(1.0),
+              setEqCurve([6.5, 4.5, -1.5, 1.0, 3.0, 4.5], true),
+            ]);
+            await sleep(beatMs * 0.5);
+          }
+        }
+      } finally {
+        if (fx.effectAbortToken === token) {
+          fx.activeEffect = null;
+          await restoreRestingAudio();
+        }
+      }
+    })();
+
+    return fx.getStatus();
+  };
+
+  fx.setAutopilot = async (intensity, opts = {}) => {
+    if (fx.autopilotTimer) {
+      clearInterval(fx.autopilotTimer);
+      fx.autopilotTimer = null;
+    }
+
+    if (intensity === 'off') {
+      fx.autopilotEnabled = false;
+      fx.intensity = 'off';
+      if (opts.clubBoost === false || opts.clubBoost === undefined) {
+        fx.clubBoostEnabled = false;
+      }
+      fx.effectAbortToken++;
+      fx.activeEffect = null;
+      await restoreRestingAudio();
+      return fx.getStatus();
+    }
+
+    fx.autopilotEnabled = true;
+    fx.intensity = intensity;
+    fx.clubBoostEnabled = opts.clubBoost !== false;
+    await restoreRestingAudio();
+
+    if (opts.playlistUri) {
+      await fx.cachePlaylistExits(opts.playlistUri);
+    } else {
+      const st = getActiveState();
+      if (st?.contextUri) await fx.cachePlaylistExits(st.contextUri);
+    }
+
+    const cooldownByIntensity = {
+      club: 34000,
+      hype: 21000,
+      insane: 13500,
+    };
+    const rotation = ['bass_drop', 'filter_sweep', 'beat_gate', 'telephone_megaphone', 'pump_bounce'];
+
+    fx.autopilotTimer = setInterval(async () => {
+      if (!fx.autopilotEnabled || fx.activeEffect) return;
+      const st = getActiveState();
+      if (!st || st.isPaused) return;
+
+      const exitMs = (st.trackUid && fx.transitionExitCache.get(st.trackUid)) || (st.durMs - 20000);
+      // Stay clear of first 9s (incoming transition) and 5.5s before outgoing transition
+      if (st.posMs < 9000 || st.posMs > exitMs - 5500) return;
+
+      const cooldown = cooldownByIntensity[fx.intensity] || 20000;
+      if (Date.now() - fx.lastTriggerMs < cooldown) return;
+
+      const chosen = rotation[fx.cycleIndex % rotation.length];
+      fx.cycleIndex++;
+      const bars = chosen === 'bass_drop' ? 4 : chosen === 'beat_gate' ? 1 : 2;
+      await fx.runEffect(chosen, bars).catch(() => undefined);
+    }, 1500);
+
+    return fx.getStatus();
+  };
+
+  fx.stopAll = async () => {
+    if (fx.autopilotTimer) {
+      clearInterval(fx.autopilotTimer);
+      fx.autopilotTimer = null;
+    }
+    fx.autopilotEnabled = false;
+    fx.intensity = 'off';
+    fx.clubBoostEnabled = false;
+    fx.effectAbortToken++;
+    fx.activeEffect = null;
+    await restoreRestingAudio();
+  };
+
+  fx.getStatus = async () => {
+    const st = getActiveState();
+    if (st?.trackUri) {
+      fx.currentBpm = await getTrackBpm(st.trackUri);
+    }
+    return {
+      autopilotEnabled: fx.autopilotEnabled,
+      intensity: fx.intensity,
+      clubBoostEnabled: fx.clubBoostEnabled,
+      activeEffect: fx.activeEffect,
+      currentBpm: fx.currentBpm,
+      effectsTriggeredCount: fx.effectsTriggeredCount,
+      lastEffect: fx.lastEffect,
+      eqBandsDb: { ...fx.eqBandsDb },
+      baseVolume: fx.baseVolume,
+    };
+  };
+
+  globalThis.__spotifyPartyFx = fx;
+  return fx;
+};
+`;
+
 export class LiveCdpSpotifyBridge implements SpotifyBridge {
   private readonly cdp: CdpClient;
 
@@ -126,9 +539,11 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
         mixingApiReady: boolean;
         playlistApiReady: boolean;
         playerApiReady: boolean;
+        eqSupported: boolean;
       }>(`
         ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
         const rt = getSpotifyRuntime();
+        const eqSupported = typeof rt.EqualizerAPI?.isSupported === 'function' ? await rt.EqualizerAPI.isSupported() : Boolean(rt.EqualizerAPI);
         return {
           runtimeMode: rt.mode,
           version: rt.platform?.version ?? null,
@@ -137,6 +552,7 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
           mixingApiReady: Boolean(rt.PlaylistMixingAPI && typeof rt.PlaylistMixingAPI.setMixState === 'function'),
           playlistApiReady: Boolean(rt.PlaylistAPI && typeof rt.PlaylistAPI.getContents === 'function'),
           playerApiReady: Boolean(rt.PlayerAPI && typeof rt.PlayerAPI.play === 'function'),
+          eqSupported,
         };
       `);
 
@@ -148,7 +564,7 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
         spicetifyReady: info.spicetifyReady,
         mixingApiReady: info.mixingApiReady,
         message: ready
-          ? `Connected to Spotify Desktop (${info.version ?? 'live'}, user: ${info.username ?? 'active'}, bridge: ${info.runtimeMode}) with native PlaylistMixingAPI ready.`
+          ? `Connected to Spotify Desktop (${info.version ?? 'live'}, user: ${info.username ?? 'active'}, bridge: ${info.runtimeMode}, live-6band-FX: ${info.eqSupported ? 'ready' : 'unavailable'}) with native PlaylistMixingAPI ready.`
           : `Connected to Spotify Desktop CDP (${info.runtimeMode}), but PlaylistMixingAPI is not ready. Ensure Spotify Premium is active.`,
       };
     } catch (err) {
@@ -221,7 +637,6 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
       const AUDIO_ATTRIBUTES_V2 = 222;
       const meta = await PlaylistAPI.getMetadata(input.uri);
 
-      // Fetch all items (paginate if playlist has more items than one page)
       let items = [];
       const firstPage = await PlaylistAPI.getContents(input.uri, { offset: 0, limit: 500 });
       items = firstPage?.items ?? [];
@@ -319,7 +734,6 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
       if (typeof PlaylistAPI.resync === 'function') {
         await PlaylistAPI.resync(newUri).catch(() => undefined);
       }
-      // Give client a moment to materialize row UIDs
       await new Promise((r) => setTimeout(r, 600));
       return newUri;
       `,
@@ -588,8 +1002,11 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
     fromRow: { uri: string; uid: string; speed?: number },
     toRow: { uri: string; uid: string; speed?: number },
     candidate: TransitionCandidate,
-    presetRank = 0,
+    options?: { presetRank?: number; overridePresetId?: number },
   ): Promise<SavedTransition> {
+    const presetRank = options?.presetRank ?? 0;
+    const overridePresetId = options?.overridePresetId;
+
     const saved = await this.cdp.evaluate<
       SavedTransition,
       {
@@ -598,6 +1015,7 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
         toRow: { uri: string; uid: string; speed: number };
         candidate: TransitionCandidate;
         presetRank: number;
+        overridePresetId?: number;
       }
     >(
       `
@@ -613,10 +1031,14 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
         .catch(() => null);
 
       const presets = input.candidate.rankedPresets ?? [];
-      const chosenPreset =
+      let chosenPreset =
         presets[Math.min(Math.max(0, input.presetRank), Math.max(0, presets.length - 1))]?.preset ??
         presets[0]?.preset ??
         auto?.preset;
+
+      if (typeof input.overridePresetId === 'number') {
+        chosenPreset = { ...(chosenPreset || {}), id: input.overridePresetId };
+      }
 
       const transition = {
         ...auto,
@@ -640,6 +1062,10 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
 
       await api.setTransitionForTrack(input.playlistUri, input.fromRow.uid, transition, { previousTransition });
 
+      if (globalThis.__spotifyPartyFx?.transitionExitCache && typeof transition.overlap?.startAMs === 'number') {
+        globalThis.__spotifyPartyFx.transitionExitCache.set(input.fromRow.uid, transition.overlap.startAMs);
+      }
+
       return {
         fromTrackUri: input.fromRow.uri,
         fromTrackUid: input.fromRow.uid,
@@ -656,9 +1082,13 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
         toRow: { uri: toRow.uri, uid: toRow.uid, speed: toRow.speed ?? 1 },
         candidate,
         presetRank,
+        overridePresetId,
       },
     );
 
+    if (saved.preset?.id !== undefined) {
+      saved.preset = { ...saved.preset, label: labelForPresetId(saved.preset.id) };
+    }
     return saved;
   }
 
@@ -746,25 +1176,62 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
       `
       ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
       const { PlayerAPI, platform } = getSpotifyRuntime();
-      // Navigate Spotify UI to the party playlist so the user can view the Mix transitions live
       const playlistId = input.uri.startsWith('spotify:playlist:') ? input.uri.split(':').pop() : null;
       if (playlistId && typeof platform?.getHistory === 'function') {
         platform.getHistory()?.push?.('/playlist/' + playlistId);
       }
-      // Turn off shuffle so programmed sequential Mix transitions play in exact order
       if (typeof PlayerAPI.setShuffle === 'function') {
         await PlayerAPI.setShuffle(false).catch(() => undefined);
       }
       const opts = input.startTrackUid ? { skipTo: { uid: input.startTrackUid } } : { skipTo: { index: 0 } };
       await PlayerAPI.play({ uri: input.uri }, { featureIdentifier: 'playlist' }, opts);
-      // Poll briefly until Spotify updates playback context to the party playlist
       for (let i = 0; i < 15; i++) {
         const s = PlayerAPI.getState?.();
-        if (s?.context?.uri === input.uri && s?.item) break;
+        if (s?.context?.uri === input.uri && s?.item) {
+          if (s.isPaused && typeof PlayerAPI.resume === 'function') {
+            await PlayerAPI.resume().catch(() => undefined);
+            await new Promise((r) => setTimeout(r, 250));
+          }
+          if (!PlayerAPI.getState?.()?.isPaused) break;
+        }
         await new Promise((r) => setTimeout(r, 200));
       }
       `,
       { uri: playlistUri, startTrackUid },
+    );
+    return this.getNowPlaying();
+  }
+
+  async previewTransition(
+    playlistUri: string,
+    fromRow: { uri: string; uid: string },
+    toRow: { uri: string; uid: string },
+  ): Promise<NowPlayingState> {
+    await this.cdp.evaluate<
+      void,
+      { playlistUri: string; fromUri: string; fromUid: string; toUri: string; toUid: string }
+    >(
+      `
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { PlaylistMixingAPI, PlayerAPI } = getSpotifyRuntime();
+      if (typeof PlayerAPI?.setShuffle === 'function') {
+        await PlayerAPI.setShuffle(false).catch(() => undefined);
+      }
+      await PlaylistMixingAPI.playTransition(
+        input.fromUri,
+        input.toUri,
+        input.playlistUri,
+        { trackAUid: input.fromUid, trackBUid: input.toUid, itemSpeedA: 1, itemSpeedB: 1 },
+      );
+      await new Promise((r) => setTimeout(r, 500));
+      `,
+      {
+        playlistUri,
+        fromUri: fromRow.uri,
+        fromUid: fromRow.uid,
+        toUri: toRow.uri,
+        toUid: toRow.uid,
+      },
     );
     return this.getNowPlaying();
   }
@@ -843,6 +1310,49 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
             }
           : null,
       };
+    `);
+  }
+
+  async triggerDjEffect(effect: DjEffectName, bars?: number): Promise<PartyFxStatus> {
+    return this.cdp.evaluate<PartyFxStatus, { effect: DjEffectName; bars?: number }>(
+      `
+      ${ENSURE_PARTY_FX_ENGINE_SNIPPET}
+      const fx = await ensurePartyFxEngine();
+      return fx.runEffect(input.effect, input.bars);
+      `,
+      { effect, bars },
+    );
+  }
+
+  async setPartyFxAutopilot(
+    intensity: FxAutopilotIntensity,
+    options?: { playlistUri?: string; clubBoost?: boolean },
+  ): Promise<PartyFxStatus> {
+    return this.cdp.evaluate<
+      PartyFxStatus,
+      { intensity: FxAutopilotIntensity; playlistUri?: string; clubBoost?: boolean }
+    >(
+      `
+      ${ENSURE_PARTY_FX_ENGINE_SNIPPET}
+      const fx = await ensurePartyFxEngine();
+      return fx.setAutopilot(input.intensity, {
+        playlistUri: input.playlistUri,
+        clubBoost: input.clubBoost,
+      });
+      `,
+      {
+        intensity,
+        playlistUri: options?.playlistUri,
+        clubBoost: options?.clubBoost,
+      },
+    );
+  }
+
+  async getPartyFxStatus(): Promise<PartyFxStatus> {
+    return this.cdp.evaluate<PartyFxStatus>(`
+      ${ENSURE_PARTY_FX_ENGINE_SNIPPET}
+      const fx = await ensurePartyFxEngine();
+      return fx.getStatus();
     `);
   }
 }

@@ -1,10 +1,13 @@
 import { harmonicCost } from '../dj/camelot.js';
-import { pairKey } from '../dj/planner.js';
+import { labelForPresetId, pairKey } from '../dj/planner.js';
 import type {
   CamelotCode,
+  DjEffectName,
+  FxAutopilotIntensity,
   HealthStatus,
   MixStats,
   NowPlayingState,
+  PartyFxStatus,
   PlaylistDetails,
   PlaylistSummary,
   SavedTransition,
@@ -21,14 +24,13 @@ interface MockPlaylistRecord {
   mixEnabled: boolean;
   folderPath?: string;
   tracks: TrackWithMixData[];
-  /** Keyed by `fromTrackUid` */
   customTransitions: Map<string, SavedTransition>;
 }
 
 const PRESET_CATALOG = [
-  { id: 101, type: 1, label: 'Blend (Smooth EQ Bass Swap)' },
-  { id: 102, type: 2, label: 'Rise (High-Pass Build & Drop)' },
-  { id: 103, type: 3, label: 'Fade (Clean Volume Crossfade)' },
+  { id: 1, type: 1, label: 'Clean EQ Bass Swap (#1)' },
+  { id: 19, type: 2, label: 'Filter Sweep Build & Drop (#19)' },
+  { id: 20, type: 3, label: 'Echo-Out + Filter Slam (FX) (#20)' },
 ];
 
 const CATALOG_TRACKS: SearchTrackResult[] = [
@@ -58,11 +60,6 @@ const CATALOG_TRACKS: SearchTrackResult[] = [
   { uri: 'spotify:track:mock_l06', name: 'Despechá', artists: ['ROSALÍA'], durationMs: 157_000, bpm: 130, camelotKey: '6A' },
 ];
 
-/**
- * Stateful, realistic mock implementation of Spotify Desktop's Mix engine.
- * Lets any AI chat test full party planning, transitions, and live steering immediately
- * before Spotify Desktop + Spicetify are installed.
- */
 export class MockSpotifyBridge implements SpotifyBridge {
   private playlists = new Map<string, MockPlaylistRecord>();
   private trackLookup = new Map<string, SearchTrackResult>();
@@ -81,6 +78,18 @@ export class MockSpotifyBridge implements SpotifyBridge {
     currentIndex: 0,
     positionMs: 0,
     startedAtMs: Date.now(),
+  };
+
+  private fxState: PartyFxStatus = {
+    autopilotEnabled: false,
+    intensity: 'off',
+    clubBoostEnabled: false,
+    activeEffect: null,
+    currentBpm: 124,
+    effectsTriggeredCount: 0,
+    lastEffect: null,
+    eqBandsDb: { '60Hz': 0, '150Hz': 0, '400Hz': 0, '1kHz': 0, '2.4kHz': 0, '15kHz': 0 },
+    baseVolume: 1,
   };
 
   constructor() {
@@ -179,7 +188,7 @@ export class MockSpotifyBridge implements SpotifyBridge {
       spicetifyReady: true,
       mixingApiReady: true,
       message:
-        'Running in MOCK dry-run mode (3 sample party playlists loaded). Start without --mock once Spotify Desktop + Spicetify are installed.',
+        'Running in MOCK dry-run mode (3 sample party playlists + simulated live FX engine loaded).',
     };
   }
 
@@ -296,13 +305,12 @@ export class MockSpotifyBridge implements SpotifyBridge {
     const msPerBar = msPerBeat * 4;
 
     if (!canBeatmatch) {
-      const durationMs = 5_000;
       return [
         {
           overlap: {
             startAMs: Math.max(0, durA - 12_000),
             startBMs: 2_000,
-            durationMs,
+            durationMs: 5_000,
             isBeatmatched: false,
           },
           computedScore: 1.6,
@@ -312,10 +320,11 @@ export class MockSpotifyBridge implements SpotifyBridge {
     }
 
     const baseScore = Math.max(2.1, 3.92 - ratio * 9.5 - hCost * 0.14);
-    const barsOptions: Array<{ bars: 16 | 8 | 4; scoreOffset: number; introBars: number; outroPadBars: number }> = [
+    const barsOptions: Array<{ bars: 16 | 8 | 4 | 2; scoreOffset: number; introBars: number; outroPadBars: number }> = [
       { bars: 8, scoreOffset: 0.0, introBars: 4, outroPadBars: 14 },
       { bars: 16, scoreOffset: durA > 210_000 ? -0.12 : -0.65, introBars: 0, outroPadBars: 22 },
-      { bars: 4, scoreOffset: -0.22, introBars: 8, outroPadBars: 10 },
+      { bars: 4, scoreOffset: -0.15, introBars: 8, outroPadBars: 12 },
+      { bars: 2, scoreOffset: -0.1, introBars: 8, outroPadBars: 8 },
     ];
 
     return barsOptions
@@ -325,8 +334,8 @@ export class MockSpotifyBridge implements SpotifyBridge {
         const startBMs = Math.round(introBars * msPerBar);
         const score = Number(Math.max(1.8, Math.min(3.98, baseScore + scoreOffset)).toFixed(2));
         const orderedPresets =
-          bars === 4
-            ? [PRESET_CATALOG[1], PRESET_CATALOG[0], PRESET_CATALOG[2]]
+          bars <= 4
+            ? [PRESET_CATALOG[2], PRESET_CATALOG[1], PRESET_CATALOG[0]]
             : [PRESET_CATALOG[0], PRESET_CATALOG[1], PRESET_CATALOG[2]];
 
         return {
@@ -362,14 +371,23 @@ export class MockSpotifyBridge implements SpotifyBridge {
     fromRow: { uri: string; uid: string; speed?: number },
     toRow: { uri: string; uid: string; speed?: number },
     candidate: TransitionCandidate,
-    presetRank = 0,
+    options?: { presetRank?: number; overridePresetId?: number },
   ): Promise<SavedTransition> {
     const p = this.playlists.get(playlistUri);
     if (!p) throw new Error(`Mock playlist not found: ${playlistUri}`);
+    const presetRank = options?.presetRank ?? 0;
     const presets = candidate.rankedPresets ?? [];
-    const preset =
+    let preset =
       presets[Math.min(Math.max(0, presetRank), Math.max(0, presets.length - 1))]?.preset ??
       PRESET_CATALOG[0];
+
+    if (typeof options?.overridePresetId === 'number') {
+      preset = {
+        id: options.overridePresetId,
+        type: 3,
+        label: labelForPresetId(options.overridePresetId),
+      };
+    }
 
     const saved: SavedTransition = {
       fromTrackUri: fromRow.uri,
@@ -447,6 +465,27 @@ export class MockSpotifyBridge implements SpotifyBridge {
       contextUri: playlistUri,
       currentIndex: idx,
       positionMs: 0,
+      startedAtMs: Date.now(),
+    };
+    return this.getNowPlaying();
+  }
+
+  async previewTransition(
+    playlistUri: string,
+    fromRow: { uri: string; uid: string },
+    _toRow: { uri: string; uid: string },
+  ): Promise<NowPlayingState> {
+    const p = this.playlists.get(playlistUri);
+    if (!p) throw new Error(`Mock playlist not found: ${playlistUri}`);
+    const idx = Math.max(0, p.tracks.findIndex((t) => t.uid === fromRow.uid));
+    const track = p.tracks[idx];
+    const custom = p.customTransitions.get(fromRow.uid);
+    const startAMs = custom?.overlap.startAMs ?? Math.max(0, (track?.durationMs ?? 200_000) - 20_000);
+    this.playback = {
+      isPlaying: true,
+      contextUri: playlistUri,
+      currentIndex: idx,
+      positionMs: Math.max(0, startAMs - 3_000),
       startedAtMs: Date.now(),
     };
     return this.getNowPlaying();
@@ -537,5 +576,54 @@ export class MockSpotifyBridge implements SpotifyBridge {
           }
         : null,
     };
+  }
+
+  async triggerDjEffect(effect: DjEffectName, _bars?: number): Promise<PartyFxStatus> {
+    if (effect === 'reset_clean') {
+      this.fxState = {
+        ...this.fxState,
+        autopilotEnabled: false,
+        intensity: 'off',
+        clubBoostEnabled: false,
+        activeEffect: null,
+        eqBandsDb: { '60Hz': 0, '150Hz': 0, '400Hz': 0, '1kHz': 0, '2.4kHz': 0, '15kHz': 0 },
+      };
+      return { ...this.fxState };
+    }
+    const now = await this.getNowPlaying();
+    this.fxState.effectsTriggeredCount++;
+    this.fxState.activeEffect = effect === 'club_boost' ? null : effect;
+    if (effect === 'club_boost') {
+      this.fxState.clubBoostEnabled = true;
+      this.fxState.eqBandsDb = { '60Hz': 5, '150Hz': 3.5, '400Hz': -1.5, '1kHz': 0.5, '2.4kHz': 2.5, '15kHz': 4 };
+    }
+    this.fxState.lastEffect = {
+      name: effect,
+      trackName: now.trackName,
+      atIso: new Date().toISOString(),
+    };
+    return { ...this.fxState };
+  }
+
+  async setPartyFxAutopilot(
+    intensity: FxAutopilotIntensity,
+    options?: { playlistUri?: string; clubBoost?: boolean },
+  ): Promise<PartyFxStatus> {
+    if (intensity === 'off') {
+      this.fxState.autopilotEnabled = false;
+      this.fxState.intensity = 'off';
+      this.fxState.clubBoostEnabled = false;
+      this.fxState.eqBandsDb = { '60Hz': 0, '150Hz': 0, '400Hz': 0, '1kHz': 0, '2.4kHz': 0, '15kHz': 0 };
+    } else {
+      this.fxState.autopilotEnabled = true;
+      this.fxState.intensity = intensity;
+      this.fxState.clubBoostEnabled = options?.clubBoost !== false;
+      this.fxState.eqBandsDb = { '60Hz': 5, '150Hz': 3.5, '400Hz': -1.5, '1kHz': 0.5, '2.4kHz': 2.5, '15kHz': 4 };
+    }
+    return { ...this.fxState };
+  }
+
+  async getPartyFxStatus(): Promise<PartyFxStatus> {
+    return { ...this.fxState };
   }
 }
