@@ -117,6 +117,10 @@ export type BarPreference = 16 | 8 | 4 | 2 | 'auto';
 
 export type DjEffectName =
   | 'bass_drop'
+  | 'beat_loop_roll'
+  | 'airhorn'
+  | 'vinyl_spinback'
+  | 'dub_siren'
   | 'filter_sweep'
   | 'telephone_megaphone'
   | 'beat_gate'
