@@ -1,0 +1,118 @@
+export const CAMELOT_ORDER = [
+  '1A', '1B', '2A', '2B', '3A', '3B', '4A', '4B', '5A', '5B', '6A', '6B',
+  '7A', '7B', '8A', '8B', '9A', '9B', '10A', '10B', '11A', '11B', '12A', '12B',
+] as const;
+
+export type CamelotCode = (typeof CAMELOT_ORDER)[number];
+
+export interface PlaylistSummary {
+  uri: string;
+  name: string;
+  canAdd: boolean;
+  folderPath?: string;
+}
+
+export interface TrackWithMixData {
+  uri: string;
+  uid: string;
+  name: string;
+  artists: string[];
+  durationMs: number;
+  bpm: number | null;
+  camelotKey: CamelotCode | null;
+  speed: number;
+}
+
+export interface SearchTrackResult {
+  uri: string;
+  name: string;
+  artists: string[];
+  durationMs: number;
+  bpm: number | null;
+  camelotKey: CamelotCode | null;
+}
+
+export interface Overlap {
+  startAMs?: number;
+  startBMs?: number;
+  durationMs?: number;
+  durationBars?: number;
+  isBeatmatched?: boolean;
+}
+
+export interface TransitionPreset {
+  id?: number;
+  type?: number;
+  label?: string;
+}
+
+export interface RankedPreset {
+  preset?: TransitionPreset;
+  computedScore?: number;
+}
+
+export interface TransitionCandidate {
+  overlap: Overlap;
+  computedScore: number;
+  rankedPresets?: RankedPreset[];
+}
+
+export interface SavedTransition {
+  fromTrackUri: string;
+  fromTrackUid: string;
+  toTrackUri: string;
+  toTrackUid: string;
+  overlap: Overlap;
+  preset?: TransitionPreset;
+  isCustom: boolean;
+}
+
+export interface MixStats {
+  rawMs: number;
+  mixedMs: number;
+  introsSkippedMs: number;
+  outrosSkippedMs: number;
+  overlapMs: number;
+  transitions: number;
+  customTransitions: number;
+}
+
+export interface NowPlayingState {
+  isPlaying: boolean;
+  contextUri: string | null;
+  trackUri: string | null;
+  trackUid: string | null;
+  trackName: string | null;
+  artists: string[];
+  positionMs: number;
+  durationMs: number;
+  remainingMs: number;
+  currentIndex: number | null;
+  nextTrack: {
+    uri: string;
+    uid: string;
+    name: string;
+    artists: string[];
+  } | null;
+}
+
+export interface HealthStatus {
+  mode: 'live' | 'mock';
+  connected: boolean;
+  cdpPort?: number;
+  spicetifyReady: boolean;
+  mixingApiReady: boolean;
+  message: string;
+}
+
+export type EnergyArc = 'build' | 'peak' | 'wave' | 'chill' | 'keep_order';
+export type TransitionStyle = 'auto' | 'smooth_blend' | 'balanced' | 'tight_drop' | 'custom_bars';
+export type BarPreference = 16 | 8 | 4 | 'auto';
+
+export interface PlaylistDetails {
+  uri: string;
+  name: string;
+  mixEnabled: boolean;
+  canEdit: boolean;
+  tracks: TrackWithMixData[];
+}
