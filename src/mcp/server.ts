@@ -2,13 +2,21 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { SpotifyBridge } from '../bridge/interface.js';
 import {
+  labelForPresetId,
   pairKey,
+  pickInsaneClubPresetId,
   pickTransitionCandidate,
   planPartySet,
   resolveBarPreference,
   selectCandidatePairsToFetch,
 } from '../dj/planner.js';
-import type { EnergyArc, TransitionCandidate, TransitionStyle } from '../types.js';
+import type {
+  DjEffectName,
+  EnergyArc,
+  FxAutopilotIntensity,
+  TransitionCandidate,
+  TransitionStyle,
+} from '../types.js';
 
 function formatDuration(ms: number): string {
   const totalSec = Math.max(0, Math.round(ms / 1000));
@@ -39,16 +47,36 @@ const EnergyArcSchema = z
   );
 
 const TransitionStyleSchema = z
-  .enum(['auto', 'smooth_blend', 'balanced', 'tight_drop', 'custom_bars'])
+  .enum(['auto', 'smooth_blend', 'balanced', 'tight_drop', 'insane_club', 'custom_bars'])
   .describe(
-    'Transition pacing style: "smooth_blend" (16-bar long blends), "balanced" (8-bar club blends), "tight_drop" (4-bar fast energetic drops), "auto" (Spotify top-ranked), or "custom_bars".',
+    'Transition pacing & FX style: "insane_club" (fast 2/4-bar cuts with Echo-Out #20, Reverb-Wash #21 & Resonant Filter Drops #18/#19), "tight_drop" (4-bar energetic drops), "balanced" (8-bar club blends), "smooth_blend" (16-bar long blends), "auto", or "custom_bars".',
+  );
+
+const FxAutopilotSchema = z
+  .enum(['off', 'club', 'hype', 'insane'])
+  .describe(
+    'Autonomous mid-song beat-synced DJ FX engine intensity: "off", "club" (Club PA sub-bass boost + occasional sweep), "hype" (beat-synced drops/sweeps every ~21s), or "insane" (full festival mode: bass drops, filter sweeps, beat-gates, megaphone vocal isolates & sidechain bounce every ~14s!).',
+  );
+
+const DjEffectSchema = z
+  .enum([
+    'bass_drop',
+    'filter_sweep',
+    'telephone_megaphone',
+    'beat_gate',
+    'pump_bounce',
+    'club_boost',
+    'reset_clean',
+  ])
+  .describe(
+    'Live mid-song DJ effect: "bass_drop" (high-pass tension riser -> +11dB sub-bass slam), "filter_sweep" (underwater muffle -> resonant sweep -> air open), "telephone_megaphone" (vocal megaphone isolator -> drop), "beat_gate" (rhythmic half/quarter-beat volume chopper), "pump_bounce" (heavy beat-locked sidechain club bounce), "club_boost" (punchy Club PA EQ), or "reset_clean" (restore flat clean audio).',
   );
 
 export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
   const server = new McpServer(
     {
       name: 'spotify-party-mcp',
-      version: '0.1.0',
+      version: '0.2.0',
     },
     {
       capabilities: {
@@ -58,12 +86,12 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
     },
   );
 
-  // Built-in prompt so any AI chat knows how to act as a DJ immediately
   server.registerPrompt(
     'party_dj',
     {
       title: 'AI Spotify Party DJ',
-      description: 'Guide the AI to find a playlist, enable Spotify Mix mode, sequence an energy arc, program transitions, and steer the party live.',
+      description:
+        'Guide the AI to find a playlist, enable Spotify Mix mode, program FX transitions, activate live mid-song beat-synced DJ effects, and steer the party.',
       argsSchema: {
         playlist: z.string().describe('Playlist name or vibe requested by the user'),
         vibe: z.string().optional().describe('Party energy / transition style instructions'),
@@ -76,12 +104,13 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           content: {
             type: 'text',
             text:
-              `Act as my live AI DJ controlling Spotify's native Mix transitions.\n` +
-              `1. Check status with check_spotify_status if needed.\n` +
-              `2. Use start_party for playlist "${playlist}"` +
-              (vibe ? ` matching this vibe: "${vibe}".` : ' with an energetic build arc and smooth beatmatched transitions.') +
-              `\n3. Report the party setlist order, BPM & Camelot flow, programmed transitions, and mixed playtime clearly.\n` +
-              `4. Stay ready to steer upcoming tracks or insert song requests mid-party via steer_live_party and insert_track_next.`,
+              `Act as my live AI club DJ controlling Spotify's native Mix transitions and real-time mid-song 6-band DSP FX.\n` +
+              `1. Use start_party for playlist "${playlist}"` +
+              (vibe
+                ? ` matching this vibe: "${vibe}" (use transition_style="insane_club" and fx_autopilot="insane" if high-energy party requested).`
+                : ' with energetic build/wave arc, beatmatched transitions, and live club FX.') +
+              `\n2. Report the sequenced setlist, Echo/Reverb/Filter presets, and active mid-song FX status.\n` +
+              `3. Use trigger_dj_effect, preview_transition, steer_live_party, and insert_track_next whenever asked mid-party.`,
           },
         },
       ],
@@ -92,9 +121,9 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
   server.registerTool(
     'check_spotify_status',
     {
-      title: 'Check Spotify Mix Engine Status',
+      title: 'Check Spotify Mix & FX Engine Status',
       description:
-        'Verify whether the server is connected to Spotify Desktop (with Spicetify + PlaylistMixingAPI ready) or running in mock dry-run mode.',
+        'Verify whether the server is connected to Spotify Desktop (with PlaylistMixingAPI and 6-band live EQ FX ready) or running in mock dry-run mode.',
     },
     async () => {
       const status = await bridge.health();
@@ -107,7 +136,7 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
     'find_playlists',
     {
       title: 'Find Spotify Playlists',
-      description: 'List or search playlists in the user\'s Spotify library by name.',
+      description: "List or search playlists in the user's Spotify library by name.",
       inputSchema: {
         query: z.string().optional().describe('Optional case-insensitive substring to filter playlist names'),
       },
@@ -128,7 +157,7 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
     {
       title: 'Inspect Playlist Mix & Audio Data',
       description:
-        'Read all tracks in a Spotify playlist along with Spotify\'s internal BPM, Camelot musical key, Mix mode status, and mixed vs. full playtime stats.',
+        "Read all tracks in a Spotify playlist along with Spotify's internal BPM, Camelot musical key, Mix mode status, and mixed vs. full playtime stats.",
       inputSchema: {
         playlist_uri: z.string().describe('Spotify playlist URI, e.g. spotify:playlist:...'),
       },
@@ -153,18 +182,18 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
     },
   );
 
-  // 4. Start the party! (Hero one-shot orchestration tool)
+  // 4. Start the party!
   server.registerTool(
     'start_party',
     {
-      title: 'Start Party Mix on a Playlist',
+      title: 'Start Party Mix & Live FX on a Playlist',
       description:
-        'Find a Spotify playlist, analyze every track\'s BPM & Camelot key, sequence a DJ energy arc, turn ON Spotify\'s native Mix (Remix) mode, program beatmatched song transitions onto every pair, and start playback.',
+        "Find a Spotify playlist, analyze every track's BPM & Camelot key, sequence a DJ energy arc, turn ON Spotify's native Mix mode, program beatmatched transitions (including Echo/Reverb/Filter FX presets in insane_club mode), optionally enable autonomous beat-synced mid-song DJ effects, and start playback.",
       inputSchema: {
         playlist_query: z
           .string()
           .optional()
-          .describe('Playlist name or search phrase (e.g. "Friday House"). Provide either playlist_query or playlist_uri.'),
+          .describe('Playlist name or search phrase (e.g. "UIO"). Provide either playlist_query or playlist_uri.'),
         playlist_uri: z
           .string()
           .optional()
@@ -172,9 +201,12 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
         energy_arc: EnergyArcSchema.default('build'),
         transition_style: TransitionStyleSchema.default('balanced'),
         preferred_bars: z
-          .union([z.literal(16), z.literal(8), z.literal(4)])
+          .union([z.literal(16), z.literal(8), z.literal(4), z.literal(2)])
           .optional()
-          .describe('Explicit bar length when transition_style is "custom_bars" (16 = long blend, 8 = balanced, 4 = fast drop).'),
+          .describe('Explicit bar length when transition_style is "custom_bars" (16, 8, 4, or 2 bars).'),
+        fx_autopilot: FxAutopilotSchema.default('off').describe(
+          'Optional autonomous mid-song beat-synced DJ FX engine ("off", "club", "hype", or "insane").',
+        ),
         clone_playlist: z
           .boolean()
           .default(true)
@@ -191,7 +223,6 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
     },
     async (args) => {
       try {
-        // Resolve source playlist URI
         let sourceUri = args.playlist_uri;
         let sourceName = '';
 
@@ -206,7 +237,6 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
               `No playlist matched "${args.playlist_query}". Available playlists: ${all.map((p) => p.name).join(', ')}`,
             );
           }
-          // Prefer exact case-insensitive match if available
           const exact = matches.find((p) => p.name.toLowerCase() === args.playlist_query!.trim().toLowerCase());
           const chosen = exact ?? matches[0];
           sourceUri = chosen.uri;
@@ -219,7 +249,6 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           return errorResult(`Playlist "${sourceName}" needs at least 2 tracks to mix transitions.`);
         }
 
-        // Fetch transition candidates for promising harmonic/BPM pairs
         const candidatePairs =
           args.energy_arc === 'keep_order'
             ? sourceDetails.tracks.slice(0, -1).map((a, i) => ({
@@ -232,14 +261,12 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
 
         const candidatesMap = await bridge.getTransitionCandidates(candidatePairs);
 
-        // Plan track order & best transitions
         const plan = planPartySet(sourceDetails.tracks, candidatesMap, {
           energyArc: args.energy_arc as EnergyArc,
           transitionStyle: args.transition_style as TransitionStyle,
           preferredBars: args.preferred_bars,
         });
 
-        // Ensure every consecutive planned pair has candidates fetched
         const missingPairs = plan.pairs
           .filter((p) => !candidatesMap.has(pairKey(p.from.uri, p.to.uri)))
           .map((p) => ({
@@ -253,7 +280,6 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           for (const [k, v] of extra) candidatesMap.set(k, v);
         }
 
-        // Clone or reorder in place
         let activeUri = sourceUri;
         let activeName = sourceName;
         let activeTracks = sourceDetails.tracks;
@@ -273,7 +299,6 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           );
         }
 
-        // Enable Spotify's native Mix mode
         const mixEnabled = await bridge.setMixMode(activeUri, true);
         if (!mixEnabled) {
           return errorResult(
@@ -281,7 +306,7 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           );
         }
 
-        // Program transitions onto each track row (using the active playlist's row UIDs!)
+        const insaneClub = args.transition_style === 'insane_club';
         const barPref = resolveBarPreference(args.transition_style as TransitionStyle, args.preferred_bars);
         const programmedTransitions: Array<{
           index: number;
@@ -301,15 +326,22 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           const rowA = activeTracks[i];
           const rowB = activeTracks[i + 1];
           const candidates = candidatesMap.get(pairKey(rowA.uri, rowB.uri)) ?? [];
-          const picked = pickTransitionCandidate(candidates, barPref);
+          const picked = pickTransitionCandidate(candidates, barPref, insaneClub);
+          const bpmDelta = rowA.bpm !== null && rowB.bpm !== null ? rowB.bpm - rowA.bpm : null;
 
           let savedPresetLabel: string | null = null;
           if (picked && args.transition_style !== 'auto') {
-            const saved = await bridge.saveCustomTransition(activeUri, rowA, rowB, picked, 0);
+            const overridePresetId = insaneClub
+              ? pickInsaneClubPresetId(i, bpmDelta, Boolean(picked.overlap.isBeatmatched))
+              : undefined;
+            const saved = await bridge.saveCustomTransition(activeUri, rowA, rowB, picked, {
+              presetRank: 0,
+              overridePresetId,
+            });
             savedPresetLabel =
-              saved.preset?.label ?? (saved.preset?.id !== undefined ? `Preset #${saved.preset.id}` : 'Spotify Auto');
+              saved.preset?.label ?? labelForPresetId(saved.preset?.id);
           } else if (picked) {
-            savedPresetLabel = picked.rankedPresets?.[0]?.preset?.label ?? 'Spotify Auto';
+            savedPresetLabel = labelForPresetId(picked.rankedPresets?.[0]?.preset?.id);
           }
 
           programmedTransitions.push({
@@ -330,6 +362,14 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
         const stats = await bridge.getMixStats(activeUri);
         const nowPlaying = args.autoplay ? await bridge.playPlaylist(activeUri) : await bridge.getNowPlaying();
 
+        let fxStatus = null;
+        if (args.fx_autopilot && args.fx_autopilot !== 'off') {
+          fxStatus = await bridge.setPartyFxAutopilot(args.fx_autopilot as FxAutopilotIntensity, {
+            playlistUri: activeUri,
+            clubBoost: true,
+          });
+        }
+
         return jsonText({
           status: args.autoplay ? 'party_started' : 'party_ready',
           sourcePlaylist: { uri: sourceUri, name: sourceName },
@@ -343,6 +383,7 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
             energyArc: args.energy_arc,
             transitionStyle: args.transition_style,
             barPreference: barPref,
+            fxAutopilot: args.fx_autopilot,
           },
           summary: {
             totalTracks: activeTracks.length,
@@ -354,6 +395,7 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
             customTransitionsSaved: stats.customTransitions,
           },
           nowPlaying,
+          fxStatus,
           setlist: activeTracks.map((t, idx) => ({
             position: idx + 1,
             uid: t.uid,
@@ -377,7 +419,7 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
     {
       title: 'Get Spotify Transition Candidates',
       description:
-        'Fetch Spotify\'s ranked beat-grid transition candidates (bar lengths, cue-out/cue-in ms, beatmatch flag, score, and ranked Fade/Rise/Blend presets) for a specific track pair.',
+        "Fetch Spotify's ranked beat-grid transition candidates (bar lengths, cue-out/cue-in ms, beatmatch flag, score, and ranked EQ/FX presets) for a specific track pair.",
       inputSchema: {
         from_track_uri: z.string().describe('Outgoing Spotify track URI (spotify:track:...)'),
         to_track_uri: z.string().describe('Incoming Spotify track URI (spotify:track:...)'),
@@ -398,7 +440,10 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
             durationSec: c.overlap.durationMs ? Number((c.overlap.durationMs / 1000).toFixed(1)) : null,
             isBeatmatched: Boolean(c.overlap.isBeatmatched),
             overlap: c.overlap,
-            rankedPresets: c.rankedPresets ?? [],
+            rankedPresets: (c.rankedPresets ?? []).map((rp) => ({
+              ...rp,
+              label: labelForPresetId(rp.preset?.id),
+            })),
           })),
         });
       } catch (err) {
@@ -413,13 +458,13 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
     {
       title: 'Set Custom Track Transition',
       description:
-        'Customize the Spotify Mix transition leaving a specific track row in a mixed playlist (pick bar length, candidate index, EQ/filter preset rank, manual cue-out/cue-in ms, or reset back to Spotify Auto).',
+        'Customize the Spotify Mix transition leaving a specific track row in a mixed playlist (pick bar length, candidate index, explicit FX preset ID like 20=Echo-Out or 21=Reverb-Wash, manual cue-out/cue-in ms, or reset back to Spotify Auto).',
       inputSchema: {
         playlist_uri: z.string().describe('Active mixed Spotify playlist URI'),
         from_track_uid: z
           .string()
           .optional()
-          .describe('Row UID of the outgoing track (from inspect_playlist_mix / start_party). Alternatively pass track_position (1-based).'),
+          .describe('Row UID of the outgoing track. Alternatively pass track_position (1-based).'),
         track_position: z
           .number()
           .int()
@@ -427,9 +472,9 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           .optional()
           .describe('1-based index of the outgoing track in the playlist (alternative to from_track_uid).'),
         preferred_bars: z
-          .union([z.literal(16), z.literal(8), z.literal(4)])
+          .union([z.literal(16), z.literal(8), z.literal(4), z.literal(2)])
           .optional()
-          .describe('Pick Spotify\'s best beatmatched transition of this bar length.'),
+          .describe("Pick Spotify's best beatmatched transition of this bar length."),
         candidate_index: z
           .number()
           .int()
@@ -441,7 +486,16 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           .int()
           .min(0)
           .default(0)
-          .describe('Which ranked EQ/filter preset to apply (0 = top recommended, 1 = alternate e.g. Rise/Blend, 2 = Fade).'),
+          .describe('Which ranked preset to apply when override_preset_id is not specified.'),
+        override_preset_id: z
+          .number()
+          .int()
+          .min(0)
+          .max(25)
+          .optional()
+          .describe(
+            'Optional explicit Spotify native DSP preset ID: 20 = Echo-Out + Filter Slam, 21 = Reverb-Wash + Filter Drop, 22 = Hall Reverb Blend, 19 = Filter Sweep Build & Drop, 18 = Resonant Filter Drop, 3 = Hard EQ + Filter Slam, 1 = Clean EQ Bass Swap.',
+          ),
         start_a_ms: z.number().int().min(0).optional().describe('Optional manual cue-out timestamp (ms) on outgoing track A.'),
         start_b_ms: z.number().int().min(0).optional().describe('Optional manual cue-in timestamp (ms) on incoming track B.'),
         duration_ms: z.number().int().min(500).optional().describe('Optional manual overlap length in milliseconds.'),
@@ -505,7 +559,6 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           };
         }
 
-        // Apply any manual timing overrides requested by the AI
         const customized: TransitionCandidate = {
           ...chosen,
           overlap: {
@@ -516,13 +569,10 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           },
         };
 
-        const saved = await bridge.saveCustomTransition(
-          args.playlist_uri,
-          rowA,
-          rowB,
-          customized,
-          args.preset_rank,
-        );
+        const saved = await bridge.saveCustomTransition(args.playlist_uri, rowA, rowB, customized, {
+          presetRank: args.preset_rank,
+          overridePresetId: args.override_preset_id,
+        });
 
         return jsonText({
           status: 'transition_updated',
@@ -537,21 +587,71 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
     },
   );
 
-  // 7. Live mid-party steering (locks current track & re-sequences/re-mixes everything upcoming!)
+  // 7. Preview a specific transition (jumps straight to 3s before startAMs!)
+  server.registerTool(
+    'preview_transition',
+    {
+      title: 'Preview Specific Transition Only',
+      description:
+        "Jump directly to 3 seconds before a specific transition's cue-out point (startAMs - 3s) using Spotify's native playTransition engine so you immediately hear just the transition blend.",
+      inputSchema: {
+        playlist_uri: z
+          .string()
+          .optional()
+          .describe('Mixed playlist URI (defaults to currently playing playlist context).'),
+        transition_number: z
+          .number()
+          .int()
+          .min(1)
+          .describe('1-based transition index (1 = Track 1 -> Track 2, 2 = Track 2 -> Track 3, etc.).'),
+      },
+    },
+    async ({ playlist_uri, transition_number }) => {
+      try {
+        const now = await bridge.getNowPlaying();
+        const uri = playlist_uri ?? now.contextUri;
+        if (!uri || !uri.startsWith('spotify:playlist:')) {
+          return errorResult('No active Spotify playlist detected. Pass playlist_uri or start a party first.');
+        }
+        const details = await bridge.getPlaylistTracks(uri);
+        const idx = transition_number - 1;
+        if (idx < 0 || idx >= details.tracks.length - 1) {
+          return errorResult(
+            `Transition #${transition_number} is out of range for "${details.name}" (valid: 1..${Math.max(1, details.tracks.length - 1)}).`,
+          );
+        }
+        const rowA = details.tracks[idx];
+        const rowB = details.tracks[idx + 1];
+        const state = await bridge.previewTransition(uri, rowA, rowB);
+        return jsonText({
+          status: 'previewing_transition',
+          transitionNumber: transition_number,
+          from: `${rowA.name} — ${rowA.artists.join(', ')}`,
+          to: `${rowB.name} — ${rowB.artists.join(', ')}`,
+          nowPlaying: state,
+        });
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // 8. Live mid-party steering
   server.registerTool(
     'steer_live_party',
     {
-      title: 'Steer Live Party Upcoming Tracks & Transitions',
+      title: 'Steer Live Party Upcoming Tracks, Transitions & FX',
       description:
-        'Dynamically adjust an already-playing mixed playlist ahead of the playhead! Keeps played tracks and the currently playing track untouched, then reorders upcoming tracks and re-programs their Spotify Mix transitions to match a new energy arc or transition pacing.',
+        'Dynamically adjust an already-playing mixed playlist ahead of the playhead! Keeps played tracks and the currently playing track untouched, reorders upcoming tracks, re-programs their Spotify Mix transitions (including Echo/Reverb/Filter FX in insane_club mode), and optionally adjusts live mid-song FX autopilot.',
       inputSchema: {
         playlist_uri: z
           .string()
           .optional()
           .describe('Playlist URI to steer. Defaults to the currently playing playlist context.'),
         energy_arc: EnergyArcSchema.default('peak'),
-        transition_style: TransitionStyleSchema.default('tight_drop'),
-        preferred_bars: z.union([z.literal(16), z.literal(8), z.literal(4)]).optional(),
+        transition_style: TransitionStyleSchema.default('insane_club'),
+        preferred_bars: z.union([z.literal(16), z.literal(8), z.literal(4), z.literal(2)]).optional(),
+        fx_autopilot: FxAutopilotSchema.optional().describe('Optionally update live mid-song FX autopilot intensity.'),
         also_update_current_outro: z
           .boolean()
           .default(true)
@@ -601,10 +701,10 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           await bridge.setMixMode(playlistUri, true);
         }
 
+        const insaneClub = args.transition_style === 'insane_club';
         const barPref = resolveBarPreference(args.transition_style as TransitionStyle, args.preferred_bars);
         const startPairIdx = args.also_update_current_outro ? Math.max(0, lockPrefixCount - 1) : lockPrefixCount;
 
-        // Fetch any missing consecutive pairs after reorder
         const missing = [];
         for (let i = startPairIdx; i < updatedTracks.length - 1; i++) {
           const a = updatedTracks[i];
@@ -623,9 +723,18 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           const rowA = updatedTracks[i];
           const rowB = updatedTracks[i + 1];
           const candidates = candidatesMap.get(pairKey(rowA.uri, rowB.uri)) ?? [];
-          const picked = pickTransitionCandidate(candidates, barPref);
+          const picked = pickTransitionCandidate(candidates, barPref, insaneClub);
+          const bpmDelta = rowA.bpm !== null && rowB.bpm !== null ? rowB.bpm - rowA.bpm : null;
+          let presetLabel: string | null = null;
           if (picked && args.transition_style !== 'auto') {
-            await bridge.saveCustomTransition(playlistUri, rowA, rowB, picked, 0);
+            const overridePresetId = insaneClub
+              ? pickInsaneClubPresetId(i, bpmDelta, Boolean(picked.overlap.isBeatmatched))
+              : undefined;
+            const saved = await bridge.saveCustomTransition(playlistUri, rowA, rowB, picked, {
+              presetRank: 0,
+              overridePresetId,
+            });
+            presetLabel = saved.preset?.label ?? labelForPresetId(saved.preset?.id);
           }
           updatedTransitions.push({
             position: i + 1,
@@ -633,6 +742,15 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
             to: rowB.name,
             bars: picked?.overlap.durationBars ?? null,
             beatmatched: Boolean(picked?.overlap.isBeatmatched),
+            preset: presetLabel,
+          });
+        }
+
+        let fxStatus = null;
+        if (args.fx_autopilot) {
+          fxStatus = await bridge.setPartyFxAutopilot(args.fx_autopilot as FxAutopilotIntensity, {
+            playlistUri,
+            clubBoost: args.fx_autopilot !== 'off',
           });
         }
 
@@ -640,7 +758,13 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           status: 'party_steered',
           playlistUri,
           lockedThroughTrack: currentIdx >= 0 ? updatedTracks[currentIdx]?.name ?? null : null,
-          newSettings: { energyArc: args.energy_arc, transitionStyle: args.transition_style, barPreference: barPref },
+          newSettings: {
+            energyArc: args.energy_arc,
+            transitionStyle: args.transition_style,
+            barPreference: barPref,
+            fxAutopilot: args.fx_autopilot,
+          },
+          fxStatus,
           upcomingQueue: updatedTracks.slice(lockPrefixCount).map((t, idx) => ({
             upNext: idx + 1,
             name: t.name,
@@ -657,7 +781,7 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
     },
   );
 
-  // 8. Insert a requested song next & auto-program transitions in and out of it
+  // 9. Insert a requested song next & auto-program transitions in and out of it
   server.registerTool(
     'insert_track_next',
     {
@@ -665,11 +789,11 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
       description:
         'Search Spotify for a song (or pass a track URI), insert it directly after the currently playing song in the active party playlist, and program beatmatched Spotify Mix transitions both into and out of it.',
       inputSchema: {
-        track_query: z.string().optional().describe('Song title and/or artist to search on Spotify (e.g. "One More Time Daft Punk").'),
+        track_query: z.string().optional().describe('Song title and/or artist to search on Spotify (e.g. "Danza Kuduro Don Omar").'),
         track_uri: z.string().optional().describe('Explicit Spotify track URI (spotify:track:...).'),
         playlist_uri: z.string().optional().describe('Target party playlist URI (defaults to currently playing playlist).'),
-        transition_style: TransitionStyleSchema.default('balanced'),
-        preferred_bars: z.union([z.literal(16), z.literal(8), z.literal(4)]).optional(),
+        transition_style: TransitionStyleSchema.default('insane_club'),
+        preferred_bars: z.union([z.literal(16), z.literal(8), z.literal(4), z.literal(2)]).optional(),
       },
     },
     async (args) => {
@@ -705,6 +829,7 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
         if (idx > 0) pairsToMix.push({ aIdx: idx - 1, bIdx: idx });
         if (idx >= 0 && idx < afterTracks.length - 1) pairsToMix.push({ aIdx: idx, bIdx: idx + 1 });
 
+        const insaneClub = args.transition_style === 'insane_club';
         const barPref = resolveBarPreference(args.transition_style as TransitionStyle, args.preferred_bars);
         const candidatesMap = await bridge.getTransitionCandidates(
           pairsToMix.map(({ aIdx, bIdx }) => ({
@@ -720,15 +845,25 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           const rowA = afterTracks[aIdx];
           const rowB = afterTracks[bIdx];
           const candidates = candidatesMap.get(pairKey(rowA.uri, rowB.uri)) ?? [];
-          const picked = pickTransitionCandidate(candidates, barPref);
+          const picked = pickTransitionCandidate(candidates, barPref, insaneClub);
+          const bpmDelta = rowA.bpm !== null && rowB.bpm !== null ? rowB.bpm - rowA.bpm : null;
+          let presetLabel: string | null = null;
           if (picked) {
-            await bridge.saveCustomTransition(playlistUri, rowA, rowB, picked, 0);
+            const overridePresetId = insaneClub
+              ? pickInsaneClubPresetId(aIdx, bpmDelta, Boolean(picked.overlap.isBeatmatched))
+              : undefined;
+            const saved = await bridge.saveCustomTransition(playlistUri, rowA, rowB, picked, {
+              presetRank: 0,
+              overridePresetId,
+            });
+            presetLabel = saved.preset?.label ?? labelForPresetId(saved.preset?.id);
           }
           programmed.push({
             from: rowA.name,
             to: rowB.name,
             bars: picked?.overlap.durationBars ?? null,
             beatmatched: Boolean(picked?.overlap.isBeatmatched),
+            preset: presetLabel,
           });
         }
 
@@ -745,7 +880,81 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
     },
   );
 
-  // 9. Now playing
+  // 10. Trigger live mid-song DJ effect on demand!
+  server.registerTool(
+    'trigger_dj_effect',
+    {
+      title: 'Trigger Live Mid-Song DJ Effect',
+      description:
+        "Fire an immediate beat-synced mid-song DJ effect on the currently playing Spotify track using Spotify's real-time 6-band DSP EQ and volume envelope (bass_drop, filter_sweep, telephone_megaphone, beat_gate, pump_bounce, club_boost, or reset_clean).",
+      inputSchema: {
+        effect: DjEffectSchema,
+        bars: z
+          .number()
+          .int()
+          .min(1)
+          .max(8)
+          .optional()
+          .describe('Optional duration in musical bars (e.g. 4 for bass_drop, 2 for filter_sweep / megaphone / pump_bounce, 1 for beat_gate).'),
+      },
+    },
+    async ({ effect, bars }) => {
+      try {
+        const status = await bridge.triggerDjEffect(effect as DjEffectName, bars);
+        return jsonText({ status: 'effect_triggered', effect, fxStatus: status });
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // 11. Toggle continuous autonomous mid-song Party FX Autopilot!
+  server.registerTool(
+    'set_party_fx_autopilot',
+    {
+      title: 'Set Autonomous Mid-Song Party FX Autopilot',
+      description:
+        'Enable or disable the in-client beat-synced Party FX Autopilot that automatically triggers bass drops, underwater filter sweeps, rhythmic beat-gates, vocal megaphone builds, and sidechain club bounce mid-song while yielding cleanly around transitions.',
+      inputSchema: {
+        intensity: FxAutopilotSchema,
+        club_boost: z
+          .boolean()
+          .default(true)
+          .describe('Keep punchy Club PA sub-bass & crisp high-hat EQ boost active between effects.'),
+        playlist_uri: z.string().optional().describe('Optional active party playlist URI to cache transition cue-out zones.'),
+      },
+    },
+    async ({ intensity, club_boost, playlist_uri }) => {
+      try {
+        const status = await bridge.setPartyFxAutopilot(intensity as FxAutopilotIntensity, {
+          playlistUri: playlist_uri,
+          clubBoost: club_boost,
+        });
+        return jsonText({ status: 'fx_autopilot_updated', fxStatus: status });
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // 12. Get live Party FX status
+  server.registerTool(
+    'get_party_fx_status',
+    {
+      title: 'Get Live Party FX Engine Status',
+      description: 'Inspect current mid-song FX autopilot intensity, active DJ stunt, detected BPM, 6-band EQ dB curve, and trigger count.',
+    },
+    async () => {
+      try {
+        const status = await bridge.getPartyFxStatus();
+        return jsonText(status);
+      } catch (err) {
+        return errorResult(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  // 13. Now playing
   server.registerTool(
     'get_now_playing',
     {
@@ -767,7 +976,7 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
     },
   );
 
-  // 10. Playback transport control
+  // 14. Playback transport control
   server.registerTool(
     'playback_control',
     {
