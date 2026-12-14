@@ -61,6 +61,10 @@ const FxAutopilotSchema = z
 const DjEffectSchema = z
   .enum([
     'bass_drop',
+    'beat_loop_roll',
+    'airhorn',
+    'vinyl_spinback',
+    'dub_siren',
     'filter_sweep',
     'telephone_megaphone',
     'beat_gate',
@@ -69,7 +73,7 @@ const DjEffectSchema = z
     'reset_clean',
   ])
   .describe(
-    'Live mid-song DJ effect: "bass_drop" (high-pass tension riser -> +11dB sub-bass slam), "filter_sweep" (underwater muffle -> resonant sweep -> air open), "telephone_megaphone" (vocal megaphone isolator -> drop), "beat_gate" (rhythmic half/quarter-beat volume chopper), "pump_bounce" (heavy beat-locked sidechain club bounce), "club_boost" (punchy Club PA EQ), or "reset_clean" (restore flat clean audio).',
+    'Live mid-song DJ stunt: "bass_drop" (WebAudio white-noise & saw riser + accelerating 909 snare roll + pre-drop silence -> 808 sub-bass boom & crash slam), "beat_loop_roll" (1ms CDJ live vocal/beat repeat 1->1/2->1/4 beat on the actual playing song -> 808 drop), "airhorn" (triple-tap Reggaeton/Dancehall DJ airhorn w/ BPM stereo ping-pong delay), "vinyl_spinback" (turntable wheel-up backspin scratch + 2-bar rewind -> drop), "dub_siren" (pitch-LFO dub laser siren w/ stereo echo), "filter_sweep" (deep underwater muffle + resonant jet whoosh -> crash open), "telephone_megaphone" (vocal megaphone isolator + snare build -> 808 drop), "beat_gate" (hard 100%<->3% chopper gate + synth stabs), "pump_bounce" (deep beat-locked sidechain club bounce), "club_boost", or "reset_clean".',
   );
 
 export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
