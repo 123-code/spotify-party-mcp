@@ -92,14 +92,18 @@ Add the printed `https://<tunnel>.trycloudflare.com/mcp` URL (with the Bearer to
 
 | Tool | What it does |
 | :--- | :--- |
-| `check_spotify_status` | Verifies Spotify Desktop CDP, Spicetify, and native `PlaylistMixingAPI` readiness |
+| `check_spotify_status` | Verifies Spotify Desktop CDP, `PlaylistMixingAPI`, and live 6-band DSP EQ readiness |
 | `find_playlists` | Lists or searches playlists in your Spotify library |
 | `inspect_playlist_mix` | Reads tracks + internal BPM, Camelot keys, Mix status, and mixed playtime |
-| `start_party` | One-shot DJ launcher: finds playlist, sequences energy arc, turns Mix ON, programs transitions, hits Play |
-| `get_transition_candidates` | Inspects Spotify's ranked beat-grid transition options & EQ presets for a track pair |
-| `set_track_transition` | Customizes a single track-to-track transition (bars, preset rank, cue ms, or reset to auto) |
-| `steer_live_party` | Mid-party vibe shift: locks current track and re-sequences + re-mixes all upcoming tracks |
+| `start_party` | One-shot DJ launcher: sequences energy arc, turns Mix ON, programs transitions + optional `insane_club` Echo/Reverb/Filter FX & mid-song FX autopilot, hits Play |
+| `get_transition_candidates` | Inspects Spotify's ranked beat-grid transition options & EQ/FX presets for a track pair |
+| `set_track_transition` | Customizes a single transition (bars, explicit FX preset like `20` Echo-Out or `21` Reverb-Wash, cue ms, or reset to auto) |
+| `preview_transition` | Jumps straight to 3s before any transition (`startAMs - 3s`) so you audition just the blend |
+| `steer_live_party` | Mid-party vibe shift: locks current track and re-sequences + re-mixes all upcoming tracks & FX |
 | `insert_track_next` | Searches a song request, inserts it right after the playing song, and mixes transitions in & out |
+| `trigger_dj_effect` | Fires an immediate beat-synced mid-song DJ stunt (`bass_drop`, `filter_sweep`, `telephone_megaphone`, `beat_gate`, `pump_bounce`, `club_boost`, `reset_clean`) |
+| `set_party_fx_autopilot` | Enables autonomous mid-song beat-synced DJ effects (`off`, `club`, `hype`, `insane`) |
+| `get_party_fx_status` | Reads active mid-song FX autopilot state, detected BPM, 6-band EQ dB curve, and trigger count |
 | `get_now_playing` | Reads current track, timestamp, remaining time, and up-next track |
 | `playback_control` | Play, pause, next, previous, or seek |
 
