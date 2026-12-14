@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "spotify-party": {
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/spotify-party-mcp/dist/index.js"
+      ],
+      "env": {
+        "SPOTIFY_CDP_PORT": "9222"
+      }
+    },
+    "spotify-party-mock": {
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/spotify-party-mcp/dist/index.js",
+        "--mock"
+      ]
+    }
+  }
+}

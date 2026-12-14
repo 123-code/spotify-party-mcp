@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "spotify-party": {
+      "url": "http://127.0.0.1:3847/mcp",
+      "headers": {
+        "Authorization": "Bearer REPLACE_WITH_YOUR_MCP_AUTH_TOKEN"
+      }
+    }
+  }
+}

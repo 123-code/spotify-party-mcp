@@ -1,0 +1,115 @@
+# spotify-party-mcp
+
+A universal **Model Context Protocol (MCP)** server that lets **any AI chat** (Antigravity, Claude Desktop / Claude Web & Mobile, ChatGPT Web, Cursor, Gemini CLI) control **Spotify Desktop's native Mix ("Remix") transitions** and live-DJ your playlists from chat.
+
+> Say in chat: *"Go to my Friday House Party playlist and start the party — start smooth, build energy, and manage the song transitions."*
+
+---
+
+## How It Works
+
+Spotify's native Mix transitions (`Fade`, `Rise`, `Blend`, beat-matched overlaps, and EQ curves) only live inside Spotify's desktop & mobile apps—not the public Web API.
+
+`spotify-party-mcp` bridges any AI chat into your local Spotify Desktop app over Chrome DevTools Protocol (`localhost:9222`):
+
+1. **Non-destructive party setlist:** Clones *Playlist X* into `Party Mix — <Name>` (configurable) so your original playlist stays untouched.
+2. **Internal BPM & Camelot Key lookup:** Reads Spotify's internal `AUDIO_ATTRIBUTES_V2` (`222`) metadata—bypassing Spotify's deprecated public `/v1/audio-features` API.
+3. **Harmonic + Energy Arc sequencing:** Uses Camelot wheel compatibility + BPM energy curves (`build`, `peak`, `wave`, `chill`, or `keep_order`) combined with Spotify's own beat-grid transition scores.
+4. **Native Mix Mode & Custom Transitions:** Turns Spotify's **Mix** mode `ON` (`PlaylistMixingAPI.setMixState`) and programs beat-matched 4/8/16-bar transitions + ranked EQ/filter presets (`setTransitionForTrack`).
+5. **Live Mid-Party Steering:** Locks everything up through the currently playing song and re-sequences/re-mixes upcoming tracks—or inserts song requests next with custom transitions in and out—without interrupting playback.
+
+---
+
+## Quick Start (Test Immediately Without Spotify Installed)
+
+You can test every AI chat workflow right now using the built-in `--mock` dry-run engine (preloaded with 3 sample playlists: *Friday House Party*, *Rooftop Sunset*, *Late Night Latin & Club*):
+
+```bash
+npm install
+npm test
+```
+
+Run as a local `stdio` MCP server in mock mode:
+```bash
+npm run start:mock
+```
+
+Or run as a Streamable HTTP MCP server (`http://127.0.0.1:3847/mcp`) in mock mode:
+```bash
+npm run start:http:mock
+```
+
+---
+
+## Going Live With Spotify Desktop (macOS)
+
+1. Install **Spotify Desktop** (requires Spotify Premium for the Mix feature) and sign in once.
+2. Run the one-time Spicetify + DevTools setup script:
+   ```bash
+   ./scripts/setup-mac.sh
+   ```
+3. Launch Spotify Desktop in background DJ bridge mode:
+   ```bash
+   ./scripts/launch-spotify-dj.sh
+   ```
+4. Connect your preferred AI chat below and verify with `check_spotify_status`.
+
+---
+
+## Connecting Any AI Chat
+
+### Local AI Chats (Antigravity, Claude Desktop, Cursor, Gemini CLI)
+Copy the `spotify-party` (live) or `spotify-party-mock` (dry-run) entry from [`configs/mcp-local-stdio.json`](configs/mcp-local-stdio.json) into your AI chat's MCP config:
+
+```json
+{
+  "mcpServers": {
+    "spotify-party": {
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/spotify-party-mcp/dist/index.js"
+      ],
+      "env": {
+        "SPOTIFY_CDP_PORT": "9222"
+      }
+    }
+  }
+}
+```
+
+### Remote / Web / Mobile AI Chats (Claude.ai, ChatGPT Web)
+Run the server over Streamable HTTP with a Bearer token and expose it over HTTPS via Cloudflare Tunnel:
+
+```bash
+./scripts/start-tunnel.sh           # Live Spotify mode
+./scripts/start-tunnel.sh --mock    # Dry-run mock mode
+```
+
+Add the printed `https://<tunnel>.trycloudflare.com/mcp` URL (with the Bearer token) in your chat app's Custom MCP Connectors settings.
+
+---
+
+## Available MCP Tools
+
+| Tool | What it does |
+| :--- | :--- |
+| `check_spotify_status` | Verifies Spotify Desktop CDP, Spicetify, and native `PlaylistMixingAPI` readiness |
+| `find_playlists` | Lists or searches playlists in your Spotify library |
+| `inspect_playlist_mix` | Reads tracks + internal BPM, Camelot keys, Mix status, and mixed playtime |
+| `start_party` | One-shot DJ launcher: finds playlist, sequences energy arc, turns Mix ON, programs transitions, hits Play |
+| `get_transition_candidates` | Inspects Spotify's ranked beat-grid transition options & EQ presets for a track pair |
+| `set_track_transition` | Customizes a single track-to-track transition (bars, preset rank, cue ms, or reset to auto) |
+| `steer_live_party` | Mid-party vibe shift: locks current track and re-sequences + re-mixes all upcoming tracks |
+| `insert_track_next` | Searches a song request, inserts it right after the playing song, and mixes transitions in & out |
+| `get_now_playing` | Reads current track, timestamp, remaining time, and up-next track |
+| `playback_control` | Play, pause, next, previous, or seek |
+
+---
+
+## Example Prompts to Type in Any AI Chat
+
+- *"Go to my Friday House Party playlist and start the party — build the energy smoothly with 16-bar blends."*
+- *"Switch the rest of the party to peak club energy with tight 4-bar drops."*
+- *"Make the transition out of the current song a dramatic Rise preset."*
+- *"Throw Daft Punk's One More Time up next and blend smoothly into it."*
+- *"How much mixed playtime is left and what's coming up next?"*
