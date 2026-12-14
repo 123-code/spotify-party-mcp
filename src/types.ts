@@ -106,8 +106,41 @@ export interface HealthStatus {
 }
 
 export type EnergyArc = 'build' | 'peak' | 'wave' | 'chill' | 'keep_order';
-export type TransitionStyle = 'auto' | 'smooth_blend' | 'balanced' | 'tight_drop' | 'custom_bars';
-export type BarPreference = 16 | 8 | 4 | 'auto';
+export type TransitionStyle =
+  | 'auto'
+  | 'smooth_blend'
+  | 'balanced'
+  | 'tight_drop'
+  | 'insane_club'
+  | 'custom_bars';
+export type BarPreference = 16 | 8 | 4 | 2 | 'auto';
+
+export type DjEffectName =
+  | 'bass_drop'
+  | 'filter_sweep'
+  | 'telephone_megaphone'
+  | 'beat_gate'
+  | 'pump_bounce'
+  | 'club_boost'
+  | 'reset_clean';
+
+export type FxAutopilotIntensity = 'off' | 'club' | 'hype' | 'insane';
+
+export interface PartyFxStatus {
+  autopilotEnabled: boolean;
+  intensity: FxAutopilotIntensity;
+  clubBoostEnabled: boolean;
+  activeEffect: string | null;
+  currentBpm: number | null;
+  effectsTriggeredCount: number;
+  lastEffect: {
+    name: string;
+    trackName: string | null;
+    atIso: string;
+  } | null;
+  eqBandsDb: Record<string, number>;
+  baseVolume: number;
+}
 
 export interface PlaylistDetails {
   uri: string;

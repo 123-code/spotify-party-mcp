@@ -11,10 +11,49 @@ export function pairKey(aUri: string, bUri: string): string {
   return `${aUri}>${bUri}`;
 }
 
+/** Human-readable labels for Spotify's native PlaylistMixingAPI preset IDs (verified via _styleAPI). */
+export const SPOTIFY_PRESET_LABELS: Record<number, string> = {
+  1: 'Clean EQ Bass Swap',
+  2: 'Smooth Volume & Low-Cut Blend',
+  3: 'Hard EQ + Filter Slam',
+  4: 'Warm Filter Cross',
+  5: 'High-Pass Rise Out',
+  6: 'Hard Filter Cut',
+  8: 'Punchy Rise & Bass Swap',
+  9: 'Low-Pass Intro Sweep',
+  10: 'Filter Blend',
+  16: 'Sharp EQ Swap',
+  17: 'Resonant High-Pass Riser',
+  18: 'Resonant Filter Drop',
+  19: 'Filter Sweep Build & Drop',
+  20: 'Echo-Out + Filter Slam (FX)',
+  21: 'Reverb-Wash + Filter Drop (FX)',
+  22: 'Hall Reverb Blend (FX)',
+};
+
+export function labelForPresetId(id?: number): string {
+  if (id === undefined) return 'Spotify Auto';
+  return SPOTIFY_PRESET_LABELS[id] ? `${SPOTIFY_PRESET_LABELS[id]} (#${id})` : `Preset #${id}`;
+}
+
+/**
+ * Picks a high-energy Spotify native DSP FX preset for `insane_club` party transitions:
+ * - Tempo jump / non-beatmatched bridge -> Echo-Out + Filter Slam (#20) or Reverb-Wash (#21)
+ * - Same-tempo perreo/club slam -> cycles Echo-Out (#20), Resonant Filter Drop (#18),
+ *   Hard EQ + Filter Slam (#3), Reverb-Wash (#21), and Filter Sweep Build & Drop (#19).
+ */
+export function pickInsaneClubPresetId(pairIndex: number, bpmDelta: number | null, isBeatmatched: boolean): number {
+  if (!isBeatmatched || (bpmDelta !== null && Math.abs(bpmDelta) >= 8)) {
+    return pairIndex % 2 === 0 ? 20 : 21;
+  }
+  const cycle = [20, 18, 21, 3, 19, 22];
+  return cycle[pairIndex % cycle.length];
+}
+
 export interface PlanOptions {
   energyArc: EnergyArc;
   transitionStyle: TransitionStyle;
-  preferredBars?: 16 | 8 | 4;
+  preferredBars?: 16 | 8 | 4 | 2;
   /** Pin the first N tracks (e.g. already played + currently playing track during live steering). */
   lockPrefixCount?: number;
   /** Pin a specific track UID to open the unlocked segment. */
@@ -49,7 +88,7 @@ const NOT_BEATMATCHED_COST = 25;
 const UNFETCHED_COST = 4;
 const MAX_BEATMATCH_RATIO = 0.08;
 
-export function resolveBarPreference(style: TransitionStyle, preferredBars?: 16 | 8 | 4): BarPreference {
+export function resolveBarPreference(style: TransitionStyle, preferredBars?: 16 | 8 | 4 | 2): BarPreference {
   if (style === 'custom_bars' && preferredBars) return preferredBars;
   switch (style) {
     case 'smooth_blend':
@@ -57,6 +96,8 @@ export function resolveBarPreference(style: TransitionStyle, preferredBars?: 16 
     case 'balanced':
       return 8;
     case 'tight_drop':
+      return 4;
+    case 'insane_club':
       return 4;
     case 'auto':
     default:
@@ -68,12 +109,31 @@ function beatmatchedCandidates(candidates: TransitionCandidate[]): TransitionCan
   return candidates.filter((c) => c.overlap.isBeatmatched);
 }
 
-function bestOfBars(candidates: TransitionCandidate[], bars: number): TransitionCandidate | null {
+function bestOfBars(
+  candidates: TransitionCandidate[],
+  bars: number,
+  preferEarlierCut = false,
+): TransitionCandidate | null {
   let best: TransitionCandidate | null = null;
   for (const candidate of candidates) {
     if (candidate.overlap.durationBars !== bars) continue;
+    if (!best) {
+      best = candidate;
+      continue;
+    }
+    if (preferEarlierCut) {
+      // In insane_club mode, prefer cutting out earlier (skipping dead tail) and entering B right at energy
+      const scoreClose = Math.abs(candidate.computedScore - best.computedScore) <= 0.35;
+      if (scoreClose) {
+        const aEarlier = (candidate.overlap.startAMs ?? Infinity) < (best.overlap.startAMs ?? Infinity);
+        const bHasEnergy = (candidate.overlap.startBMs ?? 0) >= (best.overlap.startBMs ?? 0);
+        if (aEarlier || bHasEnergy) {
+          best = candidate;
+          continue;
+        }
+      }
+    }
     if (
-      !best ||
       candidate.computedScore > best.computedScore ||
       (candidate.computedScore === best.computedScore &&
         (candidate.overlap.startBMs ?? 0) < (best.overlap.startBMs ?? 0))
@@ -87,16 +147,26 @@ function bestOfBars(candidates: TransitionCandidate[], bars: number): Transition
 export function pickTransitionCandidate(
   candidates: TransitionCandidate[],
   preference: BarPreference,
+  insaneClub = false,
 ): TransitionCandidate | null {
   if (!candidates.length) return null;
   const usable = beatmatchedCandidates(candidates);
   if (usable.length === 0) return candidates[0] ?? null;
   if (preference === 'auto') return usable[0] ?? null;
 
+  if (insaneClub) {
+    // Alternate crisp 4-bar & punchy 2-bar high-energy club cuts where strongly rated
+    const fourBar = bestOfBars(usable, 4, true);
+    const twoBar = bestOfBars(usable, 2, true);
+    if (fourBar && fourBar.computedScore >= 3.05) return fourBar;
+    if (twoBar && twoBar.computedScore >= 3.3) return twoBar;
+    return fourBar ?? twoBar ?? usable[0] ?? null;
+  }
+
   const exact = bestOfBars(usable, preference);
   if (exact && exact.computedScore >= MIN_PREFERRED_SCORE) return exact;
 
-  const half = preference > 4 ? bestOfBars(usable, preference / 2) : null;
+  const half = preference > 2 ? bestOfBars(usable, preference / 2) : null;
   if (half) return half;
 
   return exact ?? usable[0] ?? null;
@@ -125,7 +195,7 @@ function pairTransitionCost(
   if (exact && exact.computedScore >= MIN_PREFERRED_SCORE) {
     return Math.max(0, SCORE_CEILING - exact.computedScore);
   }
-  const half = preference > 4 ? bestOfBars(usable, preference / 2) : null;
+  const half = preference > 2 ? bestOfBars(usable, preference / 2) : null;
   return NO_PREFERRED_LENGTH_COST + (half ? Math.max(0, SCORE_CEILING - half.computedScore) : 1);
 }
 
@@ -134,16 +204,13 @@ function tempoStepCost(fromBpm: number, toBpm: number, arc: EnergyArc): number {
   const absDelta = Math.abs(delta);
   switch (arc) {
     case 'build':
-      // Reward gentle climbs, penalize drops
       return absDelta * 0.35 + (delta < 0 ? -delta * 0.3 : 0);
     case 'peak':
-      // Keep tempos tightly clustered, penalize steep drops
-      return absDelta * 0.45 + (delta < -3 ? (-delta - 3) * 0.35 : 0);
+      // Open hot at high BPM, allow smooth controlled step-downs without extra penalty
+      return absDelta * 0.35 + (delta > 6 ? (delta - 6) * 0.3 : 0);
     case 'chill':
-      // Strongly prefer minimal BPM drift in either direction
       return absDelta * 0.55;
     case 'wave':
-      // Allow controlled rises and deliberate breathers
       return absDelta * 0.3;
     case 'keep_order':
     default:
@@ -151,7 +218,6 @@ function tempoStepCost(fromBpm: number, toBpm: number, arc: EnergyArc): number {
   }
 }
 
-/** Position-dependent target BPM curve normalized over [0, 1] progress through the set. */
 function targetProgressBpm(progress: number, minBpm: number, maxBpm: number, arc: EnergyArc): number {
   const span = maxBpm - minBpm;
   if (span <= 0) return minBpm;
@@ -159,10 +225,9 @@ function targetProgressBpm(progress: number, minBpm: number, maxBpm: number, arc
     case 'build':
       return minBpm + span * Math.pow(progress, 0.85);
     case 'peak':
-      // Fast ramp into high energy and hold near top
-      return minBpm + span * (0.65 + 0.35 * Math.sin(progress * Math.PI));
+      // Open immediately at peak club BPM (100%) and ride high energy across the set
+      return minBpm + span * (1.0 - 0.75 * Math.pow(progress, 1.15));
     case 'wave': {
-      // Classic 2-wave DJ arc: warm-up -> peak 1 (0.35) -> dip (0.55) -> peak 2 (0.85) -> outro
       const wave =
         progress < 0.35
           ? (progress / 0.35) * 0.85
@@ -174,7 +239,6 @@ function targetProgressBpm(progress: number, minBpm: number, maxBpm: number, arc
       return minBpm + span * wave;
     }
     case 'chill':
-      // Gentle arch centered in lower-mid tempo band
       return minBpm + span * (0.2 + 0.35 * Math.sin(progress * Math.PI));
     case 'keep_order':
     default:
@@ -182,10 +246,6 @@ function targetProgressBpm(progress: number, minBpm: number, maxBpm: number, arc
   }
 }
 
-/**
- * Selects which track pairs should have their Spotify transition candidates fetched
- * prior to planning (all pairs for <=45 tracks; top harmonic/BPM successors for huge sets).
- */
 export function selectCandidatePairsToFetch(
   tracks: TrackWithMixData[],
   maxPairs = 1600,
@@ -196,7 +256,6 @@ export function selectCandidatePairsToFetch(
 
   const pairs: Array<{ aUri: string; bUri: string; speedA: number; speedB: number }> = [];
   const seen = new Set<string>();
-
   const maxSuccessors = Math.min(n - 1, Math.max(8, Math.floor(maxPairs / n)));
 
   for (let i = 0; i < n; i++) {
@@ -222,7 +281,6 @@ export function selectCandidatePairsToFetch(
   return pairs;
 }
 
-/** Deterministic PRNG (Mulberry32) so planning is reproducible and testable. */
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -239,6 +297,7 @@ export function planPartySet(
   options: PlanOptions,
 ): PartyPlan {
   const barPreference = resolveBarPreference(options.transitionStyle, options.preferredBars);
+  const insaneClub = options.transitionStyle === 'insane_club';
   const lockCount = Math.max(0, Math.min(options.lockPrefixCount ?? 0, tracks.length));
 
   const lockedPrefix = tracks.slice(0, lockCount);
@@ -260,7 +319,6 @@ export function planPartySet(
       const minBpm = Math.min(...bpms);
       const maxBpm = Math.max(...bpms);
 
-      // Anchor into locked prefix if live-steering mid-party
       const anchorTrack = lockedPrefix.length > 0 ? lockedPrefix[lockedPrefix.length - 1] : null;
       const pinFirstIndex = options.startTrackUid
         ? mixable.findIndex((t) => t.uid === options.startTrackUid)
@@ -292,7 +350,6 @@ export function planPartySet(
         return total;
       };
 
-      // Initial seed order sorted by BPM direction matching the arc
       const baseOrder = [...mixable];
       if (pinFirstIndex > 0) {
         const [pinned] = baseOrder.splice(pinFirstIndex, 1);
@@ -314,7 +371,6 @@ export function planPartySet(
       for (let r = 0; r < restarts; r++) {
         const current = [...baseOrder];
         if (r > 0) {
-          // Shuffle movable portion for restart diversity
           for (let i = current.length - 1; i > fixedHead; i--) {
             const j = fixedHead + Math.floor(rand() * (i - fixedHead + 1));
             [current[i], current[j]] = [current[j], current[i]];
@@ -332,7 +388,6 @@ export function planPartySet(
           let j = fixedHead + Math.floor(rand() * span);
           if (i === j) j = fixedHead + ((j - fixedHead + 1) % span);
 
-          // Alternate between swap and 2-opt segment reversal
           const useReverse = rand() < 0.45 && Math.abs(i - j) >= 2;
           const lo = Math.min(i, j);
           const hi = Math.max(i, j);
@@ -355,7 +410,6 @@ export function planPartySet(
               globalBest = [...current];
             }
           } else {
-            // Revert move
             if (useReverse) {
               for (let l = lo, h = hi; l < h; l++, h--) {
                 [current[l], current[h]] = [current[h], current[l]];
@@ -380,7 +434,7 @@ export function planPartySet(
     const from = orderedTracks[i];
     const to = orderedTracks[i + 1];
     const candidates = candidatesMap.get(pairKey(from.uri, to.uri)) ?? [];
-    const candidate = pickTransitionCandidate(candidates, barPreference);
+    const candidate = pickTransitionCandidate(candidates, barPreference, insaneClub);
     if (candidate?.overlap.isBeatmatched) {
       beatmatchedPairs++;
     } else {
