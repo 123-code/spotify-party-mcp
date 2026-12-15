@@ -16,7 +16,8 @@ Spotify's native Mix transitions (`Fade`, `Rise`, `Blend`, beat-matched overlaps
 2. **Internal BPM & Camelot Key lookup:** Reads Spotify's internal `AUDIO_ATTRIBUTES_V2` (`222`) metadata—bypassing Spotify's deprecated public `/v1/audio-features` API.
 3. **Harmonic + Energy Arc sequencing:** Uses Camelot wheel compatibility + BPM energy curves (`build`, `peak`, `wave`, `chill`, or `keep_order`) combined with Spotify's own beat-grid transition scores.
 4. **Native Mix Mode & Custom Transitions:** Turns Spotify's **Mix** mode `ON` (`PlaylistMixingAPI.setMixState`) and programs beat-matched 4/8/16-bar transitions + ranked EQ/filter presets (`setTransitionForTrack`).
-5. **Live Mid-Party Steering:** Locks everything up through the currently playing song and re-sequences/re-mixes upcoming tracks—or inserts song requests next with custom transitions in and out—without interrupting playback.
+5. **Structure-Aware & Key-Tuned Mid-Song DJ FX (v4):** Reads Spotify's internal beat/downbeat grid (`ext 217`), musical root key (`ext 222`), and 20ms 3-band `lows/mids/highs` waveform (`ext 237`) to pre-map the 2–4 real breakdown → chorus drops per track—landing key-tuned sub-bass drops, analog filter sweeps, and Pioneer CDJ-3000 Slip-Mode loop rolls dead-on Beat 1 with zero random timers or out-of-key synth clashes.
+6. **Live Mid-Party Steering:** Locks everything up through the currently playing song and re-sequences/re-mixes upcoming tracks—or inserts song requests next with custom transitions in and out—without interrupting playback.
 
 ---
 
@@ -102,8 +103,8 @@ Add the printed `https://<tunnel>.trycloudflare.com/mcp` URL (with the Bearer to
 | `steer_live_party` | Mid-party vibe shift: locks current track and re-sequences + re-mixes all upcoming tracks & FX |
 | `insert_track_next` | Searches a song request, inserts it right after the playing song, and mixes transitions in & out |
 | `trigger_dj_effect` | Fires an immediate beat-synced mid-song DJ stunt (`bass_drop` w/ WebAudio riser + 909 snare roll + 808 boom, `beat_loop_roll` 1ms CDJ live vocal repeat, `airhorn` w/ ping-pong delay, `vinyl_spinback` wheel-up rewind, `dub_siren`, `filter_sweep`, `telephone_megaphone`, `beat_gate`, `pump_bounce`, `club_boost`, `reset_clean`) |
-| `set_party_fx_autopilot` | Enables autonomous mid-song beat-synced DJ effects (`off`, `club`, `hype`, `insane`) |
-| `get_party_fx_status` | Reads active mid-song FX autopilot state, detected BPM, 6-band EQ dB curve, and trigger count |
+| `set_party_fx_autopilot` | Enables v4 waveform-drop-aware mid-song DJ FX (`off`, `club`, `hype`, `insane`) locked to real bar downbeats & root key |
+| `get_party_fx_status` | Reads active mid-song FX state, detected BPM & root key, pre-mapped upcoming drop cues, and 6-band EQ dB curve |
 | `get_now_playing` | Reads current track, timestamp, remaining time, and up-next track |
 | `playback_control` | Play, pause, next, previous, or seek |
 
