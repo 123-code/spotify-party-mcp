@@ -110,19 +110,16 @@ const getSpotifyRuntime = () => {
 `;
 
 /**
- * In-client Hybrid Mid-Song DJ FX Engine v3 installed onto `globalThis.__spotifyPartyFx`.
- * Combines 3 real-time audio engines directly inside Spotify's Chromium renderer (48kHz / ~5ms):
- *  1. WebAudio Festival Synth & Sampler Deck (white-noise filter risers, accelerating 909 snare rolls,
- *     808 sub-bass impact booms, stereo crash washes, triple-tap reggaeton airhorns w/ BPM ping-pong delay,
- *     dub sirens, and turntable vinyl spinbacks) routed straight to Spotify's audio output.
- *  2. 1ms CDJ Beat-Repeat Audio Looper (`PlayerAPI.seekTo`) physically stuttering the playing track's vocals/beat.
- *  3. Atomic 6-Band DSP EQ (`EqualizerAPI`) + Hard Chopper / Fake-Out Silence Volume Envelopes (`PlaybackAPI`).
+ * In-client Structure-Aware & Beat-Grid-Locked DJ FX Engine v4 (`globalThis.__spotifyPartyFx`).
+ * Uses Spotify's internal extensions 217 (exact sub-ms beat/downbeat grid), 222 (root musical key & BPM),
+ * and 237 (20ms 3-band lows/mids/highs waveform) to pre-map real breakdown -> chorus drops per song,
+ * landing every build, filter sweep, and CDJ-3000 Slip-Mode Loop Roll dead-on Beat 1 in the song's key.
  */
 const ENSURE_PARTY_FX_ENGINE_SNIPPET = `
 ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
 const ensurePartyFxEngine = async () => {
   const rt = getSpotifyRuntime();
-  if (globalThis.__spotifyPartyFx && globalThis.__spotifyPartyFx.version === 3) {
+  if (globalThis.__spotifyPartyFx && globalThis.__spotifyPartyFx.version === 4) {
     return globalThis.__spotifyPartyFx;
   }
   if (globalThis.__spotifyPartyFx?.stopAll) {
@@ -140,12 +137,23 @@ const ensurePartyFxEngine = async () => {
     throw new Error('EqualizerAPI / PlaybackAPI / PlayerAPI unavailable in Spotify runtime');
   }
 
-  const CLUB_CURVE = [5.5, 3.8, -1.8, 0.5, 2.8, 4.2];
+  const CLUB_CURVE = [5.0, 3.5, -1.6, 0.5, 2.4, 3.8];
   const FLAT_CURVE = [0, 0, 0, 0, 0, 0];
+
+  // Musical root-note -> warm club sub-bass fundamental Hz (38-74 Hz sweet spot, 100% in-key!)
+  const NOTE_TO_SUB_HZ = {
+    'C': 65.41, 'C#': 69.30, 'DB': 69.30,
+    'D': 73.42, 'D#': 38.89, 'EB': 38.89,
+    'E': 41.20,
+    'F': 43.65, 'F#': 46.25, 'GB': 46.25,
+    'G': 49.00, 'G#': 51.91, 'AB': 51.91,
+    'A': 55.00, 'A#': 58.27, 'BB': 58.27,
+    'B': 61.74,
+  };
 
   const initialVol = await playback.getVolume().catch(() => 1);
 
-  // --- WebAudio 48kHz DJ FX Synthesizer & Master Limiter Bus ---
+  // --- WebAudio 48kHz Studio DJ FX Bus (subtle, key-tuned, brickwall-limited) ---
   let audioCtx = null;
   let masterBus = null;
   let voiceBus = null;
@@ -158,14 +166,14 @@ const ensurePartyFxEngine = async () => {
     if (!audioCtx || audioCtx.state === 'closed') {
       audioCtx = new AC();
       const comp = audioCtx.createDynamicsCompressor();
-      comp.threshold.value = -5;
-      comp.knee.value = 6;
-      comp.ratio.value = 14;
-      comp.attack.value = 0.002;
-      comp.release.value = 0.12;
+      comp.threshold.value = -6;
+      comp.knee.value = 8;
+      comp.ratio.value = 12;
+      comp.attack.value = 0.003;
+      comp.release.value = 0.15;
 
       masterBus = audioCtx.createGain();
-      masterBus.gain.value = 0.78;
+      masterBus.gain.value = 0.52; // Balanced to sit inside the track rather than overpowering it
 
       voiceBus = audioCtx.createGain();
       voiceBus.gain.value = 1.0;
@@ -174,7 +182,6 @@ const ensurePartyFxEngine = async () => {
       comp.connect(masterBus);
       masterBus.connect(audioCtx.destination);
 
-      // Reusable 2.5s stereo white-noise buffer
       const sr = audioCtx.sampleRate;
       const len = Math.floor(sr * 2.5);
       noiseBuf = audioCtx.createBuffer(2, len, sr);
@@ -183,11 +190,10 @@ const ensurePartyFxEngine = async () => {
         for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
       }
 
-      // Warm analog soft-clip waveshaper curve
       softClipCurve = new Float32Array(512);
       for (let i = 0; i < 512; i++) {
         const x = (i * 2) / 512 - 1;
-        softClipCurve[i] = Math.tanh(x * 2.4);
+        softClipCurve[i] = Math.tanh(x * 1.8);
       }
     }
     if (audioCtx.state === 'suspended') {
@@ -206,13 +212,12 @@ const ensurePartyFxEngine = async () => {
       oldBus.gain.exponentialRampToValueAtTime(0.0001, now + 0.03);
       setTimeout(() => { try { oldBus.disconnect(); } catch {} }, 60);
 
-      // Re-create clean voiceBus feeding existing compressor chain
       const comp = audioCtx.createDynamicsCompressor();
-      comp.threshold.value = -5;
-      comp.knee.value = 6;
-      comp.ratio.value = 14;
-      comp.attack.value = 0.002;
-      comp.release.value = 0.12;
+      comp.threshold.value = -6;
+      comp.knee.value = 8;
+      comp.ratio.value = 12;
+      comp.attack.value = 0.003;
+      comp.release.value = 0.15;
       voiceBus = audioCtx.createGain();
       voiceBus.gain.value = 1.0;
       voiceBus.connect(comp);
@@ -220,250 +225,55 @@ const ensurePartyFxEngine = async () => {
     } catch {}
   };
 
-  // Synth Primitive 1: Chest-rattling 808 Sub-Bass Impact Boom + Stereo Crash Shimmer
-  const synth808DropImpact = async (intensity = 1.0) => {
+  // Key-tuned warm sub-bass drop reinforcement + silky airy cymbal breath (zero dissonant pitch!)
+  const synthKeyTunedSubImpact = async (rootSubHz = 55.0, intensity = 0.85) => {
     const wa = await ensureWebAudio();
     if (!wa) return;
     const { ctx, out } = wa;
-    const t0 = ctx.currentTime + 0.005;
+    const t0 = ctx.currentTime + 0.004;
 
-    // 808 pitch-diving sub boom (148Hz -> 40Hz)
     const osc = ctx.createOscillator();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(148, t0);
-    osc.frequency.exponentialRampToValueAtTime(48, t0 + 0.14);
-    osc.frequency.exponentialRampToValueAtTime(38, t0 + 0.85);
+    // Quick punch transient from octave above down into exact root sub-fundamental!
+    osc.frequency.setValueAtTime(rootSubHz * 2.0, t0);
+    osc.frequency.exponentialRampToValueAtTime(rootSubHz, t0 + 0.085);
+    osc.frequency.setValueAtTime(rootSubHz, t0 + 0.65);
 
     const shaper = ctx.createWaveShaper();
     shaper.curve = softClipCurve;
 
     const subGain = ctx.createGain();
     subGain.gain.setValueAtTime(0.001, t0);
-    subGain.gain.linearRampToValueAtTime(0.95 * intensity, t0 + 0.012);
-    subGain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.9);
+    subGain.gain.linearRampToValueAtTime(0.82 * intensity, t0 + 0.01);
+    subGain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.72);
 
     osc.connect(shaper).connect(subGain).connect(out);
     osc.start(t0);
-    osc.stop(t0 + 0.95);
+    osc.stop(t0 + 0.76);
 
-    // Stereo crash cymbal / white-noise impact wash
-    const crash = ctx.createBufferSource();
-    crash.buffer = noiseBuf;
-    crash.loop = true;
+    // Subtle airy stereo shimmer wash on Beat 1
+    const air = ctx.createBufferSource();
+    air.buffer = noiseBuf;
+    air.loop = true;
     const hp = ctx.createBiquadFilter();
     hp.type = 'highpass';
-    hp.frequency.setValueAtTime(4200, t0);
-    hp.frequency.exponentialRampToValueAtTime(7500, t0 + 1.2);
-
-    const crashGain = ctx.createGain();
-    crashGain.gain.setValueAtTime(0.45 * intensity, t0);
-    crashGain.gain.exponentialRampToValueAtTime(0.001, t0 + 1.25);
-
-    crash.connect(hp).connect(crashGain).connect(out);
-    crash.start(t0);
-    crash.stop(t0 + 1.3);
+    hp.frequency.setValueAtTime(5800, t0);
+    const airGain = ctx.createGain();
+    airGain.gain.setValueAtTime(0.22 * intensity, t0);
+    airGain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.95);
+    air.connect(hp).connect(airGain).connect(out);
+    air.start(t0);
+    air.stop(t0 + 1.0);
   };
 
-  // Synth Primitive 2: Punchy 909 DJ Build Snare / Clap hit scheduled at exact ctx time
-  const schedule909Snare = (ctx, out, atTime, velocity = 0.7, pitchScale = 1.0) => {
-    const body = ctx.createOscillator();
-    body.type = 'triangle';
-    body.frequency.setValueAtTime(195 * pitchScale, atTime);
-    body.frequency.exponentialRampToValueAtTime(98 * pitchScale, atTime + 0.085);
-
-    const bodyGain = ctx.createGain();
-    bodyGain.gain.setValueAtTime(0.55 * velocity, atTime);
-    bodyGain.gain.exponentialRampToValueAtTime(0.001, atTime + 0.1);
-    body.connect(bodyGain).connect(out);
-    body.start(atTime);
-    body.stop(atTime + 0.11);
-
-    const snap = ctx.createBufferSource();
-    snap.buffer = noiseBuf;
-    const bp = ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.setValueAtTime(2300 * pitchScale, atTime);
-    bp.Q.value = 1.15;
-
-    const snapGain = ctx.createGain();
-    snapGain.gain.setValueAtTime(0.62 * velocity, atTime);
-    snapGain.gain.exponentialRampToValueAtTime(0.001, atTime + 0.13);
-    snap.connect(bp).connect(snapGain).connect(out);
-    snap.start(atTime, Math.random() * 0.5);
-    snap.stop(atTime + 0.14);
-  };
-
-  // Synth Primitive 3: Festival White-Noise Resonant Riser + Dual-Saw Pitch Riser + 909 Snare Roll
-  const synthFestivalRiserAndRoll = async (durationSec, beatSec, withSnareRoll = true) => {
+  // Pioneer DJM-style key-neutral airy white-noise filter breath + optional exact-beat brushed snare ticks
+  const synthAirFilterSweep = async (durationSec, beatOffsetsSec = []) => {
     const wa = await ensureWebAudio();
     if (!wa) return;
     const { ctx, out } = wa;
-    const t0 = ctx.currentTime + 0.01;
-    const tEnd = t0 + durationSec;
+    const t0 = ctx.currentTime + 0.005;
+    const tEnd = t0 + Math.max(0.25, durationSec);
 
-    // Resonant sweeping noise riser (240Hz -> 10,500Hz)
-    const noise = ctx.createBufferSource();
-    noise.buffer = noiseBuf;
-    noise.loop = true;
-
-    const bp = ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.Q.value = 5.5;
-    bp.frequency.setValueAtTime(240, t0);
-    bp.frequency.exponentialRampToValueAtTime(10500, tEnd);
-
-    const nGain = ctx.createGain();
-    nGain.gain.setValueAtTime(0.03, t0);
-    nGain.gain.exponentialRampToValueAtTime(0.58, tEnd - 0.05);
-    nGain.gain.linearRampToValueAtTime(0.001, tEnd + 0.02);
-
-    noise.connect(bp).connect(nGain).connect(out);
-    noise.start(t0);
-    noise.stop(tEnd + 0.05);
-
-    // Stereo detuned dual-sawtooth pitch riser (130Hz -> 780Hz)
-    [-10, 10].forEach((detuneCents, idx) => {
-      const saw = ctx.createOscillator();
-      saw.type = 'sawtooth';
-      saw.detune.value = detuneCents;
-      saw.frequency.setValueAtTime(130, t0);
-      saw.frequency.exponentialRampToValueAtTime(780, tEnd);
-
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(700, t0);
-      lp.frequency.exponentialRampToValueAtTime(5200, tEnd);
-
-      const pan = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
-      if (pan) pan.pan.value = idx === 0 ? -0.6 : 0.6;
-
-      const sGain = ctx.createGain();
-      sGain.gain.setValueAtTime(0.01, t0);
-      sGain.gain.exponentialRampToValueAtTime(0.18, tEnd - 0.05);
-      sGain.gain.linearRampToValueAtTime(0.0001, tEnd + 0.02);
-
-      if (pan) saw.connect(lp).connect(pan).connect(sGain).connect(out);
-      else saw.connect(lp).connect(sGain).connect(out);
-      saw.start(t0);
-      saw.stop(tEnd + 0.05);
-    });
-
-    // Accelerating 909 Snare Build Roll (1/2 -> 1/4 -> 1/8 -> 1/16 notes!)
-    if (withSnareRoll) {
-      let cur = t0;
-      while (cur < tEnd - 0.06) {
-        const prog = (cur - t0) / durationSec;
-        const step =
-          prog < 0.4 ? beatSec * 0.5 :
-          prog < 0.72 ? beatSec * 0.25 :
-          prog < 0.9 ? beatSec * 0.125 :
-          beatSec * 0.0625;
-        const vel = 0.35 + prog * 0.65;
-        const pitch = 1.0 + prog * 0.45;
-        schedule909Snare(ctx, out, cur, vel, pitch);
-        cur += Math.max(0.045, step);
-      }
-    }
-  };
-
-  // Synth Primitive 4: Classic Triple-Tap Reggaeton / Dancehall DJ Airhorn + Stereo Dub Delay!
-  const synthReggaetonAirhorn = async (beatSec, triple = true) => {
-    const wa = await ensureWebAudio();
-    if (!wa) return;
-    const { ctx, out } = wa;
-    const t0 = ctx.currentTime + 0.01;
-
-    // Stereo ping-pong dotted-8th delay bus
-    const dryBus = ctx.createGain();
-    dryBus.gain.value = 0.85;
-    dryBus.connect(out);
-
-    const delayL = ctx.createDelay(2.0);
-    const delayR = ctx.createDelay(2.0);
-    const dTime = Math.min(0.65, Math.max(0.16, beatSec * 0.5));
-    delayL.delayTime.value = dTime;
-    delayR.delayTime.value = dTime;
-
-    const fbL = ctx.createGain();
-    const fbR = ctx.createGain();
-    fbL.gain.value = 0.38;
-    fbR.gain.value = 0.38;
-
-    const eqDelay = ctx.createBiquadFilter();
-    eqDelay.type = 'bandpass';
-    eqDelay.frequency.value = 1800;
-    eqDelay.Q.value = 1.0;
-
-    const panL = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
-    const panR = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
-    if (panL) panL.pan.value = -0.75;
-    if (panR) panR.pan.value = 0.75;
-
-    dryBus.connect(eqDelay);
-    eqDelay.connect(delayL);
-    delayL.connect(fbL);
-    fbL.connect(delayR);
-    delayR.connect(fbR);
-    fbR.connect(delayL);
-
-    if (panL && panR) {
-      delayL.connect(panL).connect(out);
-      delayR.connect(panR).connect(out);
-    } else {
-      delayL.connect(out);
-      delayR.connect(out);
-    }
-
-    // Authentic Dancehall/Reggaeton discordant airhorn cluster frequencies
-    const hornFreqs = [392.0, 466.16, 554.37, 595.0];
-    const blasts = triple
-      ? [
-          { start: t0, dur: 0.13 },
-          { start: t0 + 0.17, dur: 0.13 },
-          { start: t0 + 0.34, dur: 0.76 },
-        ]
-      : [{ start: t0, dur: 0.55 }];
-
-    for (const b of blasts) {
-      const hornGain = ctx.createGain();
-      hornGain.gain.setValueAtTime(0.001, b.start);
-      hornGain.gain.linearRampToValueAtTime(0.42, b.start + 0.015);
-      hornGain.gain.setValueAtTime(0.42, b.start + b.dur - 0.04);
-      hornGain.gain.exponentialRampToValueAtTime(0.001, b.start + b.dur);
-
-      const shaper = ctx.createWaveShaper();
-      shaper.curve = softClipCurve;
-
-      const formant = ctx.createBiquadFilter();
-      formant.type = 'bandpass';
-      formant.frequency.value = 1650;
-      formant.Q.value = 0.9;
-
-      shaper.connect(formant).connect(hornGain).connect(dryBus);
-
-      for (const f of hornFreqs) {
-        const osc = ctx.createOscillator();
-        osc.type = 'sawtooth';
-        // Slight brass pitch bend up at attack
-        osc.frequency.setValueAtTime(f * 0.96, b.start);
-        osc.frequency.exponentialRampToValueAtTime(f, b.start + 0.03);
-        osc.connect(shaper);
-        osc.start(b.start);
-        osc.stop(b.start + b.dur + 0.02);
-      }
-    }
-  };
-
-  // Synth Primitive 5: Turntable Vinyl Backspin / Wheel-Up Rewind Swoosh + Motor Brake
-  const synthVinylSpinback = async (durationSec = 0.85) => {
-    const wa = await ensureWebAudio();
-    if (!wa) return;
-    const { ctx, out } = wa;
-    const t0 = ctx.currentTime + 0.01;
-    const tPeak = t0 + durationSec * 0.76;
-    const tEnd = t0 + durationSec;
-
-    // Vinyl friction noise swoosh
     const noise = ctx.createBufferSource();
     noise.buffer = noiseBuf;
     noise.loop = true;
@@ -471,123 +281,152 @@ const ensurePartyFxEngine = async () => {
     const bp = ctx.createBiquadFilter();
     bp.type = 'bandpass';
     bp.Q.value = 4.2;
-    bp.frequency.setValueAtTime(320, t0);
-    bp.frequency.exponentialRampToValueAtTime(4800, tPeak);
-    bp.frequency.exponentialRampToValueAtTime(140, tEnd);
+    bp.frequency.setValueAtTime(420, t0);
+    bp.frequency.exponentialRampToValueAtTime(9200, tEnd);
 
     const nGain = ctx.createGain();
-    nGain.gain.setValueAtTime(0.05, t0);
-    nGain.gain.linearRampToValueAtTime(0.65, tPeak);
-    nGain.gain.exponentialRampToValueAtTime(0.001, tEnd);
+    nGain.gain.setValueAtTime(0.01, t0);
+    nGain.gain.exponentialRampToValueAtTime(0.30, tEnd - 0.04);
+    nGain.gain.linearRampToValueAtTime(0.0001, tEnd + 0.015);
+
     noise.connect(bp).connect(nGain).connect(out);
     noise.start(t0);
-    noise.stop(tEnd + 0.03);
+    noise.stop(tEnd + 0.04);
 
-    // Harmonic record-chirp pitch spin
-    const chirp = ctx.createOscillator();
-    chirp.type = 'sawtooth';
-    chirp.frequency.setValueAtTime(190, t0);
-    chirp.frequency.exponentialRampToValueAtTime(1550, tPeak);
-    chirp.frequency.exponentialRampToValueAtTime(55, tEnd);
-
-    const cFilter = ctx.createBiquadFilter();
-    cFilter.type = 'bandpass';
-    cFilter.frequency.value = 1100;
-    cFilter.Q.value = 2.2;
-
-    const cGain = ctx.createGain();
-    cGain.gain.setValueAtTime(0.02, t0);
-    cGain.gain.linearRampToValueAtTime(0.32, tPeak);
-    cGain.gain.exponentialRampToValueAtTime(0.001, tEnd);
-    chirp.connect(cFilter).connect(cGain).connect(out);
-    chirp.start(t0);
-    chirp.stop(tEnd + 0.03);
+    // Crisp, subtle hi-hat / brushed snare ticks placed ONLY on exact beat subdivisions
+    for (let i = 0; i < beatOffsetsSec.length; i++) {
+      const at = t0 + beatOffsetsSec[i];
+      if (at >= tEnd - 0.02) continue;
+      const prog = beatOffsetsSec[i] / Math.max(0.2, durationSec);
+      const tick = ctx.createBufferSource();
+      tick.buffer = noiseBuf;
+      const f = ctx.createBiquadFilter();
+      f.type = 'bandpass';
+      f.frequency.value = 3200 + prog * 2400;
+      f.Q.value = 1.8;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.10 + prog * 0.22, at);
+      g.gain.exponentialRampToValueAtTime(0.001, at + 0.075);
+      tick.connect(f).connect(g).connect(out);
+      tick.start(at, (i * 0.17) % 1.5);
+      tick.stop(at + 0.085);
+    }
   };
 
-  // Synth Primitive 6: Sound-System Pitch-LFO Dub Laser Siren + Stereo Echo
+  // Manual-only FX primitives (kept ONLY when user explicitly calls trigger_dj_effect, NEVER in autopilot!)
+  const synthReggaetonAirhorn = async (beatSec, triple = true) => {
+    const wa = await ensureWebAudio();
+    if (!wa) return;
+    const { ctx, out } = wa;
+    const t0 = ctx.currentTime + 0.01;
+    const hornFreqs = [392.0, 466.16, 554.37, 595.0];
+    const blasts = triple
+      ? [{ start: t0, dur: 0.12 }, { start: t0 + 0.16, dur: 0.12 }, { start: t0 + 0.32, dur: 0.65 }]
+      : [{ start: t0, dur: 0.48 }];
+    for (const b of blasts) {
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, b.start);
+      g.gain.linearRampToValueAtTime(0.34, b.start + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, b.start + b.dur);
+      const f = ctx.createBiquadFilter();
+      f.type = 'bandpass';
+      f.frequency.value = 1650;
+      f.Q.value = 1.0;
+      f.connect(g).connect(out);
+      for (const hz of hornFreqs) {
+        const o = ctx.createOscillator();
+        o.type = 'sawtooth';
+        o.frequency.setValueAtTime(hz * 0.97, b.start);
+        o.frequency.exponentialRampToValueAtTime(hz, b.start + 0.03);
+        o.connect(f);
+        o.start(b.start);
+        o.stop(b.start + b.dur + 0.02);
+      }
+    }
+  };
+
+  const synthVinylSpinback = async (durationSec = 0.75) => {
+    const wa = await ensureWebAudio();
+    if (!wa) return;
+    const { ctx, out } = wa;
+    const t0 = ctx.currentTime + 0.01;
+    const tPeak = t0 + durationSec * 0.78;
+    const tEnd = t0 + durationSec;
+    const noise = ctx.createBufferSource();
+    noise.buffer = noiseBuf;
+    noise.loop = true;
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.Q.value = 4.0;
+    bp.frequency.setValueAtTime(340, t0);
+    bp.frequency.exponentialRampToValueAtTime(4600, tPeak);
+    bp.frequency.exponentialRampToValueAtTime(140, tEnd);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.04, t0);
+    g.gain.linearRampToValueAtTime(0.50, tPeak);
+    g.gain.exponentialRampToValueAtTime(0.001, tEnd);
+    noise.connect(bp).connect(g).connect(out);
+    noise.start(t0);
+    noise.stop(tEnd + 0.03);
+  };
+
   const synthDubSiren = async (durationSec, beatSec) => {
     const wa = await ensureWebAudio();
     if (!wa) return;
     const { ctx, out } = wa;
     const t0 = ctx.currentTime + 0.01;
     const tEnd = t0 + durationSec;
-
     const carrier = ctx.createOscillator();
-    carrier.type = 'square';
-    carrier.frequency.setValueAtTime(660, t0);
-
+    carrier.type = 'triangle';
+    carrier.frequency.setValueAtTime(640, t0);
     const lfo = ctx.createOscillator();
-    lfo.type = 'triangle';
-    lfo.frequency.setValueAtTime(5.5, t0);
-    lfo.frequency.linearRampToValueAtTime(12.0, tEnd);
-
-    const lfoDepth = ctx.createGain();
-    lfoDepth.gain.value = 260;
-    lfo.connect(lfoDepth).connect(carrier.frequency);
-
-    const bp = ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.value = 1500;
-    bp.Q.value = 2.4;
-
+    lfo.type = 'sine';
+    lfo.frequency.setValueAtTime(5.0, t0);
+    lfo.frequency.linearRampToValueAtTime(10.0, tEnd);
+    const depth = ctx.createGain();
+    depth.gain.value = 210;
+    lfo.connect(depth).connect(carrier.frequency);
     const delay = ctx.createDelay(1.5);
-    delay.delayTime.value = Math.min(0.55, Math.max(0.15, beatSec * 0.5));
+    delay.delayTime.value = Math.min(0.5, Math.max(0.15, beatSec * 0.5));
     const fb = ctx.createGain();
-    fb.gain.value = 0.45;
+    fb.gain.value = 0.38;
     delay.connect(fb).connect(delay);
-
-    const sGain = ctx.createGain();
-    sGain.gain.setValueAtTime(0.01, t0);
-    sGain.gain.linearRampToValueAtTime(0.34, t0 + 0.04);
-    sGain.gain.setValueAtTime(0.32, tEnd - 0.08);
-    sGain.gain.exponentialRampToValueAtTime(0.001, tEnd);
-
-    carrier.connect(bp).connect(sGain);
-    sGain.connect(out);
-    sGain.connect(delay);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.26, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, tEnd);
+    carrier.connect(g);
+    g.connect(out);
+    g.connect(delay);
     delay.connect(out);
-
     lfo.start(t0);
     carrier.start(t0);
-    lfo.stop(tEnd + 0.04);
-    carrier.stop(tEnd + 0.04);
-  };
-
-  // Synth Primitive 7: Crisp Metallic Chopper Gate Tick
-  const synthGateStab = async (pitchHz = 880) => {
-    const wa = await ensureWebAudio();
-    if (!wa) return;
-    const { ctx, out } = wa;
-    const t0 = ctx.currentTime + 0.003;
-    const osc = ctx.createOscillator();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(pitchHz, t0);
-    osc.frequency.exponentialRampToValueAtTime(pitchHz * 0.45, t0 + 0.065);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.28, t0);
-    g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.07);
-    osc.connect(g).connect(out);
-    osc.start(t0);
-    osc.stop(t0 + 0.075);
+    lfo.stop(tEnd + 0.03);
+    carrier.stop(tEnd + 0.03);
   };
 
   const fx = {
-    version: 3,
+    version: 4,
     autopilotEnabled: false,
     intensity: 'off',
     clubBoostEnabled: false,
     activeEffect: null,
     effectAbortToken: 0,
     autopilotTimer: null,
-    bpmCache: new Map(),
+    analysisCache: new Map(), // trackUri -> { bpm, rootKey, rootSubHz, beatsMs, downbeatsMs, bars }
+    activeTrackPlan: null,    // { trackUri, trackUid, cues: ScheduledTrackCue[] }
+    analyzingUri: null,
     transitionExitCache: new Map(),
     currentBpm: null,
+    trackRootKey: null,
     effectsTriggeredCount: 0,
-    cycleIndex: 0,
-    lastTriggerMs: 0,
     lastEffect: null,
     baseVolume: typeof initialVol === 'number' && initialVol > 0.15 ? initialVol : 1,
     eqBandsDb: { '60Hz': 0, '150Hz': 0, '400Hz': 0, '1kHz': 0, '2.4kHz': 0, '15kHz': 0 },
+  };
+
+  const fmtTime = (ms) => {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
   };
 
   const clampDb = (v) => Math.max(-12, Math.min(12, Number(v.toFixed(2))));
@@ -616,7 +455,7 @@ const ensurePartyFxEngine = async () => {
   };
 
   const setVolRatio = async (ratio) => {
-    const v = Math.max(0.02, Math.min(1, fx.baseVolume * ratio));
+    const v = Math.max(0.05, Math.min(1, fx.baseVolume * ratio));
     await playback.setVolume(v).catch(() => undefined);
   };
 
@@ -646,19 +485,136 @@ const ensurePartyFxEngine = async () => {
     };
   };
 
-  const getTrackBpm = async (trackUri) => {
-    if (!trackUri) return 105;
-    if (fx.bpmCache.has(trackUri)) return fx.bpmCache.get(trackUri);
+  // --- Deep Structural Beat-Grid + 3-Band Waveform Analyzer (Extensions 217, 222, 237) ---
+  const analyzeTrack = async (trackUri) => {
+    if (!trackUri) return null;
+    if (fx.analysisCache.has(trackUri)) return fx.analysisCache.get(trackUri);
+
     try {
-      const resp = await metaExt?.fetch?.([trackUri, 222]);
-      const bpm = resp?.[trackUri]?.[222]?.bpm;
-      if (typeof bpm === 'number' && bpm > 40 && bpm < 220) {
-        const rounded = Math.round(bpm);
-        fx.bpmCache.set(trackUri, rounded);
-        return rounded;
+      const resp = await metaExt?.fetch?.([trackUri, 217, 222, 237]);
+      const d = resp?.[trackUri] || {};
+      const rawBpm = d[222]?.bpm;
+      const bpm = typeof rawBpm === 'number' && rawBpm > 40 && rawBpm < 220 ? rawBpm : 105;
+      const rootKey = (d[222]?.key?.key || 'A').toUpperCase();
+      const rootSubHz = NOTE_TO_SUB_HZ[rootKey] || 55.0;
+
+      const rawBeats = d[217]?.beats || [];
+      const beatsMs = rawBeats.map((b) => Math.round(b.time * 1000));
+      const downbeatsMs = rawBeats.filter((b) => b.value === 1).map((b) => Math.round(b.time * 1000));
+
+      const wf = d[237];
+      const bars = [];
+      if (wf?.lows?.length && downbeatsMs.length > 2) {
+        const winMs = wf.sampleWindowSizeMs || 20;
+        for (let i = 0; i < downbeatsMs.length - 1; i++) {
+          const s0 = Math.max(0, Math.floor(downbeatsMs[i] / winMs));
+          const s1 = Math.min(wf.lows.length, Math.ceil(downbeatsMs[i + 1] / winMs));
+          let l = 0, m = 0, h = 0;
+          const n = Math.max(1, s1 - s0);
+          for (let s = s0; s < s1; s++) {
+            l += wf.lows[s];
+            m += wf.mids[s];
+            h += wf.highs[s];
+          }
+          bars.push({
+            idx: i,
+            startMs: downbeatsMs[i],
+            endMs: downbeatsMs[i + 1],
+            low: l / n,
+            mh: (m + h) / n,
+          });
+        }
       }
-    } catch {}
-    return 105;
+
+      const info = { bpm: Math.round(bpm), exactBpm: bpm, rootKey, rootSubHz, beatsMs, downbeatsMs, bars };
+      fx.analysisCache.set(trackUri, info);
+      return info;
+    } catch {
+      return { bpm: 105, exactBpm: 105, rootKey: 'A', rootSubHz: 55.0, beatsMs: [], downbeatsMs: [], bars: [] };
+    }
+  };
+
+  // Build surgical, musically timed cues for the active track (ONLY on real breakdown -> chorus drops!)
+  const buildTrackCuePlan = async (st) => {
+    const analysis = await analyzeTrack(st.trackUri);
+    if (!analysis) return null;
+    fx.currentBpm = analysis.bpm;
+    fx.trackRootKey = analysis.rootKey;
+
+    const exitMs = (st.trackUid && fx.transitionExitCache.get(st.trackUid)) || (st.durMs - 18000);
+    const bars = analysis.bars;
+    const maxCues = fx.intensity === 'club' ? 2 : fx.intensity === 'hype' ? 3 : 4;
+    const minSpacingMs = fx.intensity === 'insane' ? 22000 : 28000;
+
+    const candidates = [];
+    if (bars.length >= 12) {
+      const avgLow = bars.reduce((a, b) => a + b.low, 0) / bars.length;
+      const avgMh = bars.reduce((a, b) => a + b.mh, 0) / bars.length;
+
+      for (let b = 4; b < bars.length - 6; b++) {
+        const dropMs = bars[b].startMs;
+        if (dropMs < 13500 || dropMs > exitMs - 8500) continue;
+
+        const preLow = (bars[b - 2].low + bars[b - 1].low) / 2;
+        const postLow = (bars[b].low + bars[b + 1].low + (bars[b + 2]?.low ?? bars[b + 1].low)) / 3;
+        const preMh = (bars[b - 2].mh + bars[b - 1].mh) / 2;
+        const postMh = (bars[b].mh + bars[b + 1].mh + (bars[b + 2]?.mh ?? bars[b + 1].mh)) / 3;
+
+        const lowJump = (postLow - preLow) / Math.max(4, avgLow);
+        const mhJump = (postMh - preMh) / Math.max(6, avgMh);
+        const phraseBonus = b % 8 === 0 ? 0.35 : b % 4 === 0 ? 0.2 : 0;
+        const score = Math.max(lowJump * 1.8, mhJump * 1.45) + phraseBonus;
+
+        if (score > 0.50 && (postLow > avgLow * 0.8 || postMh > avgMh * 0.9)) {
+          candidates.push({
+            dropBar: b,
+            buildStartMs: bars[b - 2].startMs,
+            oneBarStartMs: bars[b - 1].startMs,
+            dropMs,
+            score,
+            kind: lowJump >= mhJump ? 'bass_drop' : 'chorus_surge',
+          });
+        }
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    const picked = [];
+    for (const c of candidates) {
+      if (picked.every((p) => Math.abs(p.dropMs - c.dropMs) >= minSpacingMs)) {
+        picked.push(c);
+        if (picked.length >= maxCues) break;
+      }
+    }
+    picked.sort((a, b) => a.dropMs - b.dropMs);
+
+    // Assign musical, non-gimmicky club DJ techniques to each real drop:
+    // Top drop gets 'bass_drop', others alternate 'beat_loop_roll' (CDJ Slip-Mode) and 'filter_sweep'
+    const topDropMs = [...picked].sort((a, b) => b.score - a.score)[0]?.dropMs;
+    const altMoves = fx.intensity === 'club'
+      ? ['filter_sweep', 'bass_drop']
+      : ['beat_loop_roll', 'filter_sweep', 'bass_drop'];
+
+    const cues = picked.map((c, idx) => {
+      const assignedEffect = c.dropMs === topDropMs ? 'bass_drop' : altMoves[idx % altMoves.length];
+      return {
+        dropBar: c.dropBar,
+        buildStartMs: c.buildStartMs,
+        oneBarStartMs: c.oneBarStartMs,
+        dropMs: c.dropMs,
+        dropTimeFormatted: fmtTime(c.dropMs),
+        kind: c.kind,
+        assignedEffect,
+        fired: st.posMs > c.dropMs - 400,
+      };
+    });
+
+    return {
+      trackUri: st.trackUri,
+      trackUid: st.trackUid,
+      analysis,
+      cues,
+    };
   };
 
   fx.cachePlaylistExits = async (playlistUri) => {
@@ -681,7 +637,29 @@ const ensurePartyFxEngine = async () => {
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  fx.runEffect = async (effectName, requestedBars) => {
+  // Snap manual on-demand triggers to the very next real beat or bar downbeat from ext 217!
+  const snapToGridTarget = (analysis, posMs, barsAhead = 2) => {
+    const beatMs = 60000 / (analysis?.exactBpm || 105);
+    const dbs = analysis?.downbeatsMs || [];
+    if (dbs.length > 4) {
+      const nextDbIdx = dbs.findIndex((ms) => ms >= posMs - 40);
+      if (nextDbIdx >= 0 && dbs[nextDbIdx] - posMs <= 1400) {
+        const startMs = dbs[nextDbIdx];
+        const targetIdx = Math.min(dbs.length - 1, nextDbIdx + barsAhead);
+        const dropMs = dbs[targetIdx] > startMs ? dbs[targetIdx] : Math.round(startMs + barsAhead * 4 * beatMs);
+        return { waitMs: Math.max(0, startMs - posMs), startMs, dropMs };
+      }
+    }
+    // Fallback: snap to nearest beat from beatsMs
+    const bts = analysis?.beatsMs || [];
+    const nextBeat = bts.find((ms) => ms >= posMs - 30);
+    const waitMs = nextBeat && nextBeat - posMs <= 600 ? Math.max(0, nextBeat - posMs) : 0;
+    const startMs = posMs + waitMs;
+    return { waitMs, startMs, dropMs: Math.round(startMs + barsAhead * 4 * beatMs) };
+  };
+
+  // Core musical effect runner; accepts optional 'cueTiming' ({ startMs, dropMs }) from structural drop scheduler
+  fx.runEffect = async (effectName, requestedBars, cueTiming = null) => {
     if (effectName === 'reset_clean') {
       await fx.stopAll();
       return fx.getStatus();
@@ -697,19 +675,22 @@ const ensurePartyFxEngine = async () => {
 
     const token = ++fx.effectAbortToken;
     const st = getActiveState();
-    const bpm = await getTrackBpm(st?.trackUri);
+    const analysis = await analyzeTrack(st?.trackUri);
+    const bpm = analysis?.bpm ?? 105;
+    const exactBpm = analysis?.exactBpm ?? 105;
+    const rootSubHz = analysis?.rootSubHz ?? 55.0;
     fx.currentBpm = bpm;
-    const beatMs = Math.max(260, Math.min(900, 60000 / bpm));
+    fx.trackRootKey = analysis?.rootKey ?? null;
+    const beatMs = Math.max(260, Math.min(900, 60000 / exactBpm));
     const beatSec = beatMs / 1000;
 
     if (!fx.activeEffect) {
       const curVol = await playback.getVolume().catch(() => fx.baseVolume);
-      if (typeof curVol === 'number' && curVol > 0.3) fx.baseVolume = curVol;
+      if (typeof curVol === 'number' && curVol > 0.35) fx.baseVolume = curVol;
     }
 
     fx.activeEffect = effectName;
     fx.effectsTriggeredCount++;
-    fx.lastTriggerMs = Date.now();
     fx.lastEffect = {
       name: effectName,
       trackName: st?.trackName ?? null,
@@ -720,227 +701,211 @@ const ensurePartyFxEngine = async () => {
 
     (async () => {
       try {
-        if (effectName === 'bass_drop') {
-          // FULL FESTIVAL BUILD-UP: WebAudio Noise + Saw Riser + Accelerating 909 Snare Roll
-          // + High-Pass Bass Kill + Half-Beat Fake-Out Silence -> 808 Sub-Bass Boom & Crash Slam!
-          const buildBeats = Math.max(4, Math.min(8, ((requestedBars ?? 2) * 4)));
-          const buildMs = buildBeats * beatMs;
-          await synthFestivalRiserAndRoll(buildMs / 1000, beatSec, true);
-
-          const stepMs = 45;
-          const steps = Math.max(8, Math.round((buildMs - beatMs * 0.45) / stepMs));
-          const highPassTarget = [-12, -12, -7.0, 2.5, 8.0, 10.5];
-
-          for (let i = 0; i <= steps; i++) {
+        // Snap manual calls cleanly onto Spotify's real beat/bar grid!
+        let targetDropMs = cueTiming?.dropMs ?? null;
+        let anchorStartMs = cueTiming?.startMs ?? null;
+        if (!cueTiming && st && !st.isPaused) {
+          const barsForMove = effectName === 'beat_loop_roll' || effectName === 'beat_gate' ? 1 : (requestedBars ?? 2);
+          const snapped = snapToGridTarget(analysis, st.posMs, barsForMove);
+          if (snapped.waitMs > 15) {
+            await sleep(snapped.waitMs);
             if (fx.effectAbortToken !== token) return;
-            const t = i / steps;
-            await setEqCurve(lerpCurve(restCurve, highPassTarget, Math.pow(t, 0.75)), true);
-            if (t > 0.55) {
-              await setVolRatio(1 - ((t - 0.55) / 0.45) * 0.45);
+          }
+          anchorStartMs = snapped.startMs;
+          targetDropMs = snapped.dropMs;
+        }
+
+        const nowSnap = getActiveState();
+        const curPos = nowSnap?.posMs ?? anchorStartMs ?? 20000;
+        const buildDurationMs = targetDropMs && targetDropMs > curPos + 600
+          ? targetDropMs - curPos
+          : Math.round((requestedBars ?? 2) * 4 * beatMs);
+
+        if (effectName === 'bass_drop') {
+          // MUSICAL PRE-DROP TENSION BUILD -> LANDING DEAD-ON 'targetDropMs' IN THE SONG'S KEY!
+          // Build ticks placed on exact real beats from ext 217 (accelerating 1/2 -> 1/4 only in final bar)
+          const tickOffsetsSec = [];
+          const durSec = buildDurationMs / 1000;
+          let tSec = beatSec;
+          while (tSec < durSec - 0.12) {
+            const p = tSec / durSec;
+            tickOffsetsSec.push(tSec);
+            tSec += p < 0.55 ? beatSec * 0.5 : beatSec * 0.25;
+          }
+          await synthAirFilterSweep(durSec, tickOffsetsSec);
+
+          const preMuteWindowMs = Math.min(260, Math.round(beatMs * 0.42));
+          const sweepMs = Math.max(400, buildDurationMs - preMuteWindowMs);
+          const stepMs = 40;
+          const steps = Math.max(8, Math.round(sweepMs / stepMs));
+          const highPassTarget = [-12.0, -11.5, -5.5, 2.0, 5.5, 8.0];
+          const tWallStart = Date.now();
+
+          for (let i = 1; i <= steps; i++) {
+            if (fx.effectAbortToken !== token) return;
+            const elapsed = Date.now() - tWallStart;
+            const t = Math.min(1, elapsed / sweepMs);
+            await setEqCurve(lerpCurve(restCurve, highPassTarget, Math.pow(t, 0.8)), true);
+            if (t > 0.7) {
+              await setVolRatio(1 - ((t - 0.7) / 0.3) * 0.28);
             }
-            await sleep(stepMs);
+            if (elapsed >= sweepMs) break;
+            await sleep(Math.min(stepMs, Math.max(10, sweepMs - elapsed)));
           }
 
           if (fx.effectAbortToken !== token) return;
-          // FAKE-OUT PRE-DROP SILENCE ("HANDS UP!" half-beat mute!)
-          await setVolRatio(0.03);
-          await sleep(Math.round(beatMs * 0.45));
+          // Tight pre-drop breath pocket right before Beat 1 of the song's real drop!
+          await setVolRatio(0.32);
+          const remToDrop = targetDropMs
+            ? Math.max(40, Math.min(400, targetDropMs - (getActiveState()?.posMs ?? targetDropMs)))
+            : preMuteWindowMs;
+          await sleep(remToDrop);
 
           if (fx.effectAbortToken !== token) return;
-          // BOOM: 808 SUB-BASS IMPACT + CRASH + FULL TRACK SLAM!
-          const slamCurve = [11.5, 9.0, -2.5, 1.0, 4.0, 6.0];
+          // EXACT BEAT 1 OF THE CHORUS: Key-tuned sub thump + full bass slam!
+          const slamCurve = [10.5, 8.0, -2.0, 1.0, 3.5, 5.0];
           await Promise.all([
-            synth808DropImpact(1.0),
+            synthKeyTunedSubImpact(rootSubHz, 0.88),
             setVolRatio(1.0),
             setEqCurve(slamCurve, true),
           ]);
 
-          await sleep(Math.round(beatMs * 4));
+          // Smoothly glide from +10.5dB slam back to warm Club PA curve over 2 bars
+          const settleMs = Math.round(beatMs * 8);
+          for (let s = 1; s <= 8; s++) {
+            await sleep(Math.round(settleMs / 8));
+            if (fx.effectAbortToken !== token) return;
+            await setEqCurve(lerpCurve(slamCurve, restCurve, s / 8), true);
+          }
         } else if (effectName === 'beat_loop_roll') {
-          // REAL PIONEER CDJ LIVE VOCAL/BEAT LOOP STUTTER ON THE PLAYING SPOTIFY SONG!
-          // Loops actual audio via 1ms seekTo: 1-beat x2 -> 1/2-beat x4 -> 1/4-beat x4 -> 808 DROP!
-          const snap = getActiveState();
-          const anchorMs = Math.max(1000, Math.round(snap?.posMs ?? 20000));
-          const totalRollSec = (beatMs * 5) / 1000;
-          await synthFestivalRiserAndRoll(totalRollSec, beatSec, false);
-          await setEqCurve([-9.0, -7.0, -1.0, 3.5, 6.5, 8.5], true);
+          // PIONEER CDJ-3000 "SLIP-MODE" 1-BAR BEAT-REPEAT FILL INTO THE REAL CHORUS DROP!
+          // Starts on exact bar downbeat 'anchorMs', loops 1 beat -> 1/2 beat -> 1/4 beat across 1 bar,
+          // then seeks straight to 'dropMs' so Beat 1 of the real chorus lands with ZERO timeline shift!
+          const anchorMs = Math.max(500, Math.round(anchorStartMs ?? curPos));
+          const oneBarMs = targetDropMs && targetDropMs > anchorMs + 800
+            ? targetDropMs - anchorMs
+            : Math.round(beatMs * 4);
+          const releaseTargetMs = anchorMs + oneBarMs;
+          const bUnit = oneBarMs / 4;
 
-          const slices = [
-            beatMs, beatMs,
-            beatMs * 0.5, beatMs * 0.5, beatMs * 0.5, beatMs * 0.5,
-            beatMs * 0.25, beatMs * 0.25, beatMs * 0.25, beatMs * 0.25,
-          ];
+          await synthAirFilterSweep(oneBarMs / 1000, []);
+          await setEqCurve([-8.5, -6.5, -1.5, 2.5, 5.0, 7.0], true);
+
+          // Exact 4.0-beat CDJ division pattern: 1 + 1 + 0.5 + 0.5 + 0.25*4 = 4.0 beats!
+          const slices = [bUnit, bUnit, bUnit * 0.5, bUnit * 0.5, bUnit * 0.25, bUnit * 0.25, bUnit * 0.25, bUnit * 0.25];
+          const wallEnd = Date.now() + oneBarMs;
+
           for (let i = 0; i < slices.length; i++) {
             if (fx.effectAbortToken !== token) return;
+            const rem = wallEnd - Date.now();
+            if (rem <= 45) break;
             await player.seekTo(anchorMs).catch(() => undefined);
-            await synthGateStab(620 + i * 75);
-            await sleep(Math.max(70, Math.round(slices[i])));
+            await sleep(Math.min(Math.max(65, Math.round(slices[i])), rem));
           }
 
           if (fx.effectAbortToken !== token) return;
-          // Release loop + 808 Sub-Boom & Crash Drop!
+          // CDJ SLIP-MODE RELEASE: Jump directly onto Beat 1 of the real chorus ('releaseTargetMs')!
+          await player.seekTo(releaseTargetMs).catch(() => undefined);
           await Promise.all([
-            synth808DropImpact(0.95),
+            synthKeyTunedSubImpact(rootSubHz, 0.82),
             setVolRatio(1.0),
-            setEqCurve([11.0, 8.5, -2.0, 1.0, 4.0, 5.5], true),
+            setEqCurve([10.0, 7.5, -2.0, 1.0, 3.5, 4.8], true),
           ]);
-          await sleep(Math.round(beatMs * 3));
-        } else if (effectName === 'airhorn') {
-          // CLASSIC TRIPLE-TAP REGGAETON PARTY AIRHORN + STEREO PING-PONG DELAY!
-          await setVolRatio(0.66);
-          await synthReggaetonAirhorn(beatSec, true);
-          await sleep(1150);
-          if (fx.effectAbortToken !== token) return;
-          await setVolRatio(1.0);
-          await sleep(600);
-        } else if (effectName === 'vinyl_spinback') {
-          // JAMAICAN / QUITO SOUND-SYSTEM "WHEEL UP / PULL UP" TURNTABLE SPINBACK + 2-BAR REWIND + DROP!
-          const snap = getActiveState();
-          const curPos = snap?.posMs ?? 20000;
-          const rewindTarget = Math.max(2000, Math.round(curPos - beatMs * 8));
-
-          await synthVinylSpinback(0.85);
-          await setVolRatio(0.18);
-          await sleep(220);
-          if (fx.effectAbortToken !== token) return;
-          await setVolRatio(0.03);
-          await sleep(620);
-
-          if (fx.effectAbortToken !== token) return;
-          await player.seekTo(rewindTarget).catch(() => undefined);
-          await Promise.all([
-            synthReggaetonAirhorn(beatSec, false),
-            synth808DropImpact(0.9),
-            setVolRatio(1.0),
-            setEqCurve([11.0, 8.5, -2.0, 1.5, 4.0, 5.5], true),
-          ]);
-          await sleep(Math.round(beatMs * 3));
-        } else if (effectName === 'dub_siren') {
-          // PITCH-LFO DUB LASER SIREN + STEREO ECHO BOUNCE!
-          const durSec = Math.min(2.6, Math.max(1.4, beatSec * 4));
-          await Promise.all([
-            setVolRatio(0.74),
-            setEqCurve([6.0, 4.0, -3.0, -4.5, 1.5, 5.0], true),
-            synthDubSiren(durSec, beatSec),
-          ]);
-          await sleep(Math.round(durSec * 1000 + 400));
+          await sleep(Math.round(beatMs * 4));
         } else if (effectName === 'filter_sweep') {
-          // DEEP UNDERWATER MUFFLE + RESONANT BANDPASS JET WHOOSH -> CRASH OPEN!
-          const totalBeats = (requestedBars ?? 2) * 4;
-          const totalMs = totalBeats * beatMs;
-          await synthFestivalRiserAndRoll(totalMs / 1000, beatSec, false);
+          // SMOOTH 2-BAR ANALOG DJ COLOR-FILTER WASH LANDING WIDE-OPEN ON 'targetDropMs'!
+          await synthAirFilterSweep(buildDurationMs / 1000, []);
+          const stepMs = 40;
+          const steps = Math.max(12, Math.round(buildDurationMs / stepMs));
+          const lowPassWarm = [5.5, 4.0, -4.5, -11.0, -12.0, -12.0];
+          const midSweep = [1.5, 1.0, 5.5, 7.5, 4.0, -4.0];
+          const brightOpen = [8.0, 5.5, -1.5, 1.5, 5.5, 8.5];
+          const tWallStart = Date.now();
 
-          const stepMs = 45;
-          const steps = Math.max(12, Math.round(totalMs / stepMs));
-          const underwater = [6.5, 4.5, -6.0, -12.0, -12.0, -12.0];
-          const midResonance = [2.0, 1.5, 6.5, 9.5, 5.0, -6.0];
-          const airCrest = [8.5, 5.5, -1.5, 2.0, 7.0, 10.0];
-
-          for (let i = 0; i <= steps; i++) {
+          for (let i = 1; i <= steps; i++) {
             if (fx.effectAbortToken !== token) return;
-            const t = i / steps;
+            const elapsed = Date.now() - tWallStart;
+            const t = Math.min(1, elapsed / buildDurationMs);
             let curve;
-            if (t < 0.45) {
-              curve = lerpCurve(underwater, midResonance, t / 0.45);
-              await setVolRatio(0.64 + t * 0.35);
-            } else if (t < 0.88) {
-              curve = lerpCurve(midResonance, airCrest, (t - 0.45) / 0.43);
-              await setVolRatio(0.85 + ((t - 0.45) / 0.43) * 0.15);
-            } else {
-              curve = lerpCurve(airCrest, restCurve, (t - 0.88) / 0.12);
-            }
+            if (t < 0.5) curve = lerpCurve(lowPassWarm, midSweep, t / 0.5);
+            else curve = lerpCurve(midSweep, brightOpen, (t - 0.5) / 0.5);
             await setEqCurve(curve, true);
-            await sleep(stepMs);
+            if (elapsed >= buildDurationMs) break;
+            await sleep(Math.min(stepMs, Math.max(10, buildDurationMs - elapsed)));
           }
           if (fx.effectAbortToken === token) {
-            await synth808DropImpact(0.75);
+            await Promise.all([
+              synthKeyTunedSubImpact(rootSubHz, 0.65),
+              setEqCurve([9.0, 6.5, -1.8, 1.0, 3.5, 5.0], true),
+            ]);
+            await sleep(Math.round(beatMs * 4));
           }
-        } else if (effectName === 'telephone_megaphone') {
-          // LO-FI VOCAL MEGAPHONE ISOLATOR + 909 SNARE BUILD -> FAKE-OUT -> 808 BASS SLAM!
-          const totalBeats = Math.max(4, (requestedBars ?? 2) * 4);
-          const megaMs = (totalBeats - 0.5) * beatMs;
-          await setEqCurve([-12.0, -12.0, -2.5, 11.5, 9.5, -12.0], true);
-          await setVolRatio(0.82);
-
-          // Schedule accelerating snare roll over second half of megaphone vocal!
-          const wa = await ensureWebAudio();
-          if (wa) {
-            const startRoll = wa.ctx.currentTime + (megaMs * 0.45) / 1000;
-            const endRoll = wa.ctx.currentTime + megaMs / 1000;
-            let cur = startRoll;
-            while (cur < endRoll - 0.04) {
-              const p = (cur - startRoll) / Math.max(0.2, endRoll - startRoll);
-              const step = p < 0.6 ? beatSec * 0.25 : beatSec * 0.125;
-              schedule909Snare(wa.ctx, wa.out, cur, 0.45 + p * 0.5, 1.0 + p * 0.35);
-              cur += Math.max(0.05, step);
-            }
-          }
-
-          await sleep(Math.round(megaMs));
-          if (fx.effectAbortToken !== token) return;
-          // Half-beat fake-out mute -> 808 Bass Slam!
-          await setVolRatio(0.04);
-          await sleep(Math.round(beatMs * 0.5));
-          if (fx.effectAbortToken !== token) return;
-
-          await Promise.all([
-            synth808DropImpact(0.95),
-            setVolRatio(1.0),
-            setEqCurve([11.0, 8.5, -2.0, 1.5, 3.5, 5.5], true),
-          ]);
-          await sleep(Math.round(2.5 * beatMs));
-        } else if (effectName === 'beat_gate') {
-          // HARD 100% <-> 3% RHYTHMIC CHOPPER STUTTER GATE + SYNTH STABS -> 808 DOWNBEAT!
-          const totalBeats = Math.max(4, (requestedBars ?? 1) * 4);
-          await setEqCurve([4.0, 3.0, -2.0, 3.0, 6.5, 8.0], true);
-          const mainBeats = Math.max(2, totalBeats - 1);
-          const halfBeat = beatMs / 2;
-          for (let b = 0; b < mainBeats; b++) {
-            for (let sub = 0; sub < 2; sub++) {
-              if (fx.effectAbortToken !== token) return;
-              await Promise.all([setVolRatio(1.0), synthGateStab(740 + b * 60 + sub * 40)]);
-              await sleep(halfBeat * 0.48);
-              if (fx.effectAbortToken !== token) return;
-              await setVolRatio(0.03);
-              await sleep(halfBeat * 0.52);
-            }
-          }
-          const qtr = beatMs / 4;
-          for (let q = 0; q < 4; q++) {
-            if (fx.effectAbortToken !== token) return;
-            await Promise.all([setVolRatio(1.0), synthGateStab(980 + q * 90)]);
-            await sleep(qtr * 0.48);
-            if (fx.effectAbortToken !== token) return;
-            await setVolRatio(0.03);
-            await sleep(qtr * 0.52);
-          }
-          if (fx.effectAbortToken !== token) return;
-          await Promise.all([
-            synth808DropImpact(0.85),
-            setVolRatio(1.0),
-            setEqCurve([10.5, 8.0, -2.0, 1.0, 3.5, 5.0], true),
-          ]);
-          await sleep(Math.round(beatMs * 2));
         } else if (effectName === 'pump_bounce') {
-          // DEEP SIDECHAIN CLUB PUMPING (22% -> 100% every beat) + SUB-KICK REINFORCEMENT!
+          // SUBTLE, GROOVE-LOCKED DEMBOW SUB-BASS PULSE ON REAL BEAT TIMESTAMPS (80%..100% smooth bounce)
           const totalBeats = (requestedBars ?? 2) * 4;
           for (let b = 0; b < totalBeats; b++) {
             if (fx.effectAbortToken !== token) return;
             await Promise.all([
-              setVolRatio(0.22),
-              setEqCurve([11.0, 8.5, -2.0, 1.0, 3.5, 5.5], true),
+              setVolRatio(0.78),
+              setEqCurve([9.5, 7.0, -2.0, 0.8, 3.0, 4.5], true),
             ]);
-            await sleep(beatMs * 0.22);
-            if (fx.effectAbortToken !== token) return;
-            await setVolRatio(0.72);
-            await sleep(beatMs * 0.23);
+            await sleep(Math.round(beatMs * 0.25));
             if (fx.effectAbortToken !== token) return;
             await Promise.all([
               setVolRatio(1.0),
-              setEqCurve([7.0, 5.0, -1.5, 1.0, 3.0, 4.5], true),
+              setEqCurve([6.0, 4.2, -1.6, 0.5, 2.5, 4.0], true),
             ]);
-            await sleep(beatMs * 0.55);
+            await sleep(Math.round(beatMs * 0.75));
           }
+        } else if (effectName === 'beat_gate') {
+          // Beat-grid-locked rhythmic trance gate (manual request)
+          const totalBeats = Math.max(4, (requestedBars ?? 1) * 4);
+          const halfBeat = beatMs / 2;
+          for (let b = 0; b < totalBeats; b++) {
+            for (let sub = 0; sub < 2; sub++) {
+              if (fx.effectAbortToken !== token) return;
+              await setVolRatio(1.0);
+              await sleep(Math.round(halfBeat * 0.55));
+              if (fx.effectAbortToken !== token) return;
+              await setVolRatio(0.14);
+              await sleep(Math.round(halfBeat * 0.45));
+            }
+          }
+          if (fx.effectAbortToken === token) {
+            await Promise.all([setVolRatio(1.0), synthKeyTunedSubImpact(rootSubHz, 0.75)]);
+            await sleep(Math.round(beatMs * 2));
+          }
+        } else if (effectName === 'telephone_megaphone') {
+          // Vocal isolator build -> Beat-1 key-tuned drop (manual request)
+          const megaMs = Math.max(800, buildDurationMs - Math.round(beatMs * 0.4));
+          await setEqCurve([-12.0, -11.5, -2.0, 10.0, 8.5, -11.5], true);
+          await synthAirFilterSweep(megaMs / 1000, []);
+          await sleep(megaMs);
+          if (fx.effectAbortToken !== token) return;
+          await setVolRatio(0.30);
+          await sleep(Math.round(beatMs * 0.4));
+          if (fx.effectAbortToken !== token) return;
+          await Promise.all([
+            synthKeyTunedSubImpact(rootSubHz, 0.85),
+            setVolRatio(1.0),
+            setEqCurve([10.0, 7.5, -2.0, 1.0, 3.5, 5.0], true),
+          ]);
+          await sleep(Math.round(beatMs * 3));
+        } else if (effectName === 'airhorn') {
+          await synthReggaetonAirhorn(beatSec, true);
+          await sleep(1200);
+        } else if (effectName === 'vinyl_spinback') {
+          const rewindTarget = Math.max(0, Math.round(curPos - beatMs * 8));
+          await synthVinylSpinback(0.75);
+          await setVolRatio(0.12);
+          await sleep(740);
+          if (fx.effectAbortToken !== token) return;
+          await player.seekTo(rewindTarget).catch(() => undefined);
+          await Promise.all([setVolRatio(1.0), synthKeyTunedSubImpact(rootSubHz, 0.85)]);
+          await sleep(Math.round(beatMs * 2));
+        } else if (effectName === 'dub_siren') {
+          await synthDubSiren(Math.min(2.2, beatSec * 4), beatSec);
+          await sleep(Math.round(beatMs * 4));
         }
       } finally {
         if (fx.effectAbortToken === token) {
@@ -968,6 +933,7 @@ const ensurePartyFxEngine = async () => {
       fx.effectAbortToken++;
       abortWebAudioVoices();
       fx.activeEffect = null;
+      fx.activeTrackPlan = null;
       await restoreRestingAudio();
       return fx.getStatus();
     }
@@ -976,6 +942,7 @@ const ensurePartyFxEngine = async () => {
     fx.autopilotEnabled = true;
     fx.intensity = intensity;
     fx.clubBoostEnabled = opts.clubBoost !== false;
+    fx.activeTrackPlan = null;
     await restoreRestingAudio();
 
     if (opts.playlistUri) {
@@ -985,42 +952,54 @@ const ensurePartyFxEngine = async () => {
       if (st?.contextUri) await fx.cachePlaylistExits(st.contextUri);
     }
 
-    const cooldownByIntensity = {
-      club: 28000,
-      hype: 17000,
-      insane: 10500,
-    };
-    const rotation =
-      intensity === 'club'
-        ? ['filter_sweep', 'bass_drop', 'pump_bounce']
-        : [
-            'bass_drop',
-            'beat_loop_roll',
-            'airhorn',
-            'beat_gate',
-            'vinyl_spinback',
-            'telephone_megaphone',
-            'dub_siren',
-            'filter_sweep',
-          ];
+    // Pre-build cue plan immediately for whichever song is playing right now!
+    const initSt = getActiveState();
+    if (initSt?.trackUri) {
+      fx.activeTrackPlan = await buildTrackCuePlan(initSt);
+    }
 
+    // 60ms high-precision lookahead watcher: fires ONLY at pre-analyzed bar downbeats before real drops!
     fx.autopilotTimer = setInterval(async () => {
       if (!fx.autopilotEnabled || fx.activeEffect) return;
       const st = getActiveState();
-      if (!st || st.isPaused) return;
+      if (!st || st.isPaused || !st.trackUri) return;
 
-      const exitMs = (st.trackUid && fx.transitionExitCache.get(st.trackUid)) || (st.durMs - 18000);
-      // Stay clear of first 6.5s (incoming transition) and 5.5s before outgoing transition
-      if (st.posMs < 6500 || st.posMs > exitMs - 5500) return;
+      // Analyze new track immediately when song changes
+      if (!fx.activeTrackPlan || fx.activeTrackPlan.trackUri !== st.trackUri) {
+        if (fx.analyzingUri === st.trackUri) return;
+        fx.analyzingUri = st.trackUri;
+        try {
+          fx.activeTrackPlan = await buildTrackCuePlan(st);
+        } finally {
+          fx.analyzingUri = null;
+        }
+        return;
+      }
 
-      const cooldown = cooldownByIntensity[fx.intensity] || 15000;
-      if (Date.now() - fx.lastTriggerMs < cooldown) return;
+      // Check if playhead was rewound (re-arm future cues)
+      for (const cue of fx.activeTrackPlan.cues) {
+        if (cue.fired && st.posMs < cue.buildStartMs - 1500) {
+          cue.fired = false;
+        }
+      }
 
-      const chosen = rotation[fx.cycleIndex % rotation.length];
-      fx.cycleIndex++;
-      const bars = chosen === 'bass_drop' ? 2 : chosen === 'beat_gate' ? 1 : 2;
-      await fx.runEffect(chosen, bars).catch(() => undefined);
-    }, 1200);
+      // Check if playhead just crossed a pre-mapped bar downbeat leading into a real chorus drop!
+      for (const cue of fx.activeTrackPlan.cues) {
+        if (cue.fired) continue;
+        const triggerMs = cue.assignedEffect === 'beat_loop_roll' ? cue.oneBarStartMs : cue.buildStartMs;
+        if (st.posMs >= triggerMs - 45 && st.posMs <= triggerMs + 240) {
+          cue.fired = true;
+          await fx.runEffect(cue.assignedEffect, cue.assignedEffect === 'beat_loop_roll' ? 1 : 2, {
+            startMs: triggerMs,
+            dropMs: cue.dropMs,
+          }).catch(() => undefined);
+          break;
+        }
+        if (st.posMs > cue.dropMs) {
+          cue.fired = true;
+        }
+      }
+    }, 60);
 
     return fx.getStatus();
   };
@@ -1036,13 +1015,16 @@ const ensurePartyFxEngine = async () => {
     fx.effectAbortToken++;
     abortWebAudioVoices();
     fx.activeEffect = null;
+    fx.activeTrackPlan = null;
     await restoreRestingAudio();
   };
 
   fx.getStatus = async () => {
     const st = getActiveState();
-    if (st?.trackUri) {
-      fx.currentBpm = await getTrackBpm(st.trackUri);
+    if (st?.trackUri && (!fx.activeTrackPlan || fx.activeTrackPlan.trackUri !== st.trackUri)) {
+      const a = await analyzeTrack(st.trackUri);
+      fx.currentBpm = a?.bpm ?? fx.currentBpm;
+      fx.trackRootKey = a?.rootKey ?? fx.trackRootKey;
     }
     return {
       autopilotEnabled: fx.autopilotEnabled,
@@ -1050,6 +1032,8 @@ const ensurePartyFxEngine = async () => {
       clubBoostEnabled: fx.clubBoostEnabled,
       activeEffect: fx.activeEffect,
       currentBpm: fx.currentBpm,
+      trackRootKey: fx.trackRootKey,
+      upcomingCues: fx.activeTrackPlan?.cues ?? [],
       effectsTriggeredCount: fx.effectsTriggeredCount,
       lastEffect: fx.lastEffect,
       eqBandsDb: { ...fx.eqBandsDb },
@@ -1794,8 +1778,12 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
         }
       } else if (PlayerAPI) {
         switch (input.action) {
-          case 'play': await PlayerAPI.resume(); break;
-          case 'pause': await PlayerAPI.pause(); break;
+          case 'play':
+            if (PlayerAPI.getState?.()?.isPaused) await PlayerAPI.resume();
+            break;
+          case 'pause':
+            if (!PlayerAPI.getState?.()?.isPaused) await PlayerAPI.pause();
+            break;
           case 'next': await PlayerAPI.skipToNext(); break;
           case 'previous': await PlayerAPI.skipToPrevious(); break;
           case 'seek': if (typeof input.positionMs === 'number') await PlayerAPI.seekTo(input.positionMs); break;

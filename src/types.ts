@@ -130,12 +130,25 @@ export type DjEffectName =
 
 export type FxAutopilotIntensity = 'off' | 'club' | 'hype' | 'insane';
 
+export interface ScheduledTrackCue {
+  dropBar: number;
+  buildStartMs: number;
+  oneBarStartMs: number;
+  dropMs: number;
+  dropTimeFormatted: string;
+  kind: 'bass_drop' | 'chorus_surge';
+  assignedEffect: string;
+  fired: boolean;
+}
+
 export interface PartyFxStatus {
   autopilotEnabled: boolean;
   intensity: FxAutopilotIntensity;
   clubBoostEnabled: boolean;
   activeEffect: string | null;
   currentBpm: number | null;
+  trackRootKey?: string | null;
+  upcomingCues?: ScheduledTrackCue[];
   effectsTriggeredCount: number;
   lastEffect: {
     name: string;
