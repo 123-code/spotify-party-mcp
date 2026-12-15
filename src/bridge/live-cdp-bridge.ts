@@ -86,6 +86,7 @@ const getSpotifyRuntime = () => {
   const RootlistAPI = resolveService('RootlistAPI');
   const PlayerAPI = resolveService('PlayerAPI');
   const PlaybackAPI = resolveService('PlaybackAPI');
+  const ConnectDevicesAPI = resolveService('ConnectDevicesAPI');
   const EqualizerAPI = platform.getEqualizerAPI?.() ?? resolveService('EqualizerAPI');
   const MetadataExtensions =
     resolveService('MetadataExtensions') ??
@@ -101,6 +102,7 @@ const getSpotifyRuntime = () => {
     RootlistAPI,
     PlayerAPI,
     PlaybackAPI,
+    ConnectDevicesAPI,
     EqualizerAPI,
     MetadataExtensions,
     CosmosAsync: null,
@@ -119,7 +121,7 @@ const ENSURE_PARTY_FX_ENGINE_SNIPPET = `
 ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
 const ensurePartyFxEngine = async () => {
   const rt = getSpotifyRuntime();
-  if (globalThis.__spotifyPartyFx && globalThis.__spotifyPartyFx.version === 4) {
+  if (globalThis.__spotifyPartyFx && globalThis.__spotifyPartyFx.version === 5) {
     return globalThis.__spotifyPartyFx;
   }
   if (globalThis.__spotifyPartyFx?.stopAll) {
@@ -129,6 +131,7 @@ const ensurePartyFxEngine = async () => {
   const eq = rt.EqualizerAPI;
   const playback = rt.PlaybackAPI;
   const player = rt.PlayerAPI;
+  const connectDevices = rt.ConnectDevicesAPI ?? null;
   const metaExt = rt.MetadataExtensions;
   const mixing = rt.PlaylistMixingAPI;
   const playlistApi = rt.PlaylistAPI;
@@ -405,7 +408,8 @@ const ensurePartyFxEngine = async () => {
   };
 
   const fx = {
-    version: 4,
+    version: 5,
+    scopedPlaylistUri: null,
     autopilotEnabled: false,
     intensity: 'off',
     clubBoostEnabled: false,
@@ -455,6 +459,8 @@ const ensurePartyFxEngine = async () => {
   };
 
   const setVolRatio = async (ratio) => {
+    const activeDev = connectDevices?.getActiveDevice?.();
+    if (activeDev && activeDev.isLocal === false) return;
     const v = Math.max(0.05, Math.min(1, fx.baseVolume * ratio));
     await playback.setVolume(v).catch(() => undefined);
   };
@@ -939,30 +945,41 @@ const ensurePartyFxEngine = async () => {
     }
 
     await ensureWebAudio();
+    const initSt = getActiveState();
+    fx.scopedPlaylistUri = opts.playlistUri || initSt?.contextUri || null;
     fx.autopilotEnabled = true;
     fx.intensity = intensity;
     fx.clubBoostEnabled = opts.clubBoost !== false;
     fx.activeTrackPlan = null;
     await restoreRestingAudio();
 
-    if (opts.playlistUri) {
-      await fx.cachePlaylistExits(opts.playlistUri);
-    } else {
-      const st = getActiveState();
-      if (st?.contextUri) await fx.cachePlaylistExits(st.contextUri);
+    if (fx.scopedPlaylistUri) {
+      await fx.cachePlaylistExits(fx.scopedPlaylistUri);
     }
 
-    // Pre-build cue plan immediately for whichever song is playing right now!
-    const initSt = getActiveState();
-    if (initSt?.trackUri) {
+    if (initSt?.trackUri && (!fx.scopedPlaylistUri || initSt.contextUri === fx.scopedPlaylistUri)) {
       fx.activeTrackPlan = await buildTrackCuePlan(initSt);
     }
 
-    // 60ms high-precision lookahead watcher: fires ONLY at pre-analyzed bar downbeats before real drops!
+    // 60ms high-precision lookahead watcher: STRICTLY scoped to fx.scopedPlaylistUri & local Mac playback!
     fx.autopilotTimer = setInterval(async () => {
       if (!fx.autopilotEnabled || fx.activeEffect) return;
+
+      // Safety Guard 1: Never hijack Spotify Connect playback on another device (e.g. iPhone)!
+      const activeDev = connectDevices?.getActiveDevice?.();
+      if (activeDev && activeDev.isLocal === false) {
+        await fx.stopAll();
+        return;
+      }
+
       const st = getActiveState();
       if (!st || st.isPaused || !st.trackUri) return;
+
+      // Safety Guard 2: Auto-disarm the instant the user switches away from the party playlist!
+      if (fx.scopedPlaylistUri && st.contextUri && st.contextUri !== fx.scopedPlaylistUri) {
+        await fx.stopAll();
+        return;
+      }
 
       // Analyze new track immediately when song changes
       if (!fx.activeTrackPlan || fx.activeTrackPlan.trackUri !== st.trackUri) {
