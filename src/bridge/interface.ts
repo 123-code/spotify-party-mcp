@@ -9,6 +9,7 @@ import type {
   PlaylistSummary,
   SavedTransition,
   SearchTrackResult,
+  TrackStructure,
   TrackWithMixData,
   TransitionCandidate,
 } from '../types.js';
@@ -17,6 +18,7 @@ export interface SpotifyBridge {
   health(): Promise<HealthStatus>;
   listPlaylists(query?: string): Promise<PlaylistSummary[]>;
   getPlaylistTracks(playlistUri: string): Promise<PlaylistDetails>;
+  getTrackStructures(trackUris: string[]): Promise<Map<string, TrackStructure>>;
   clonePlaylist(sourceUri: string, newName: string, orderedTrackUris?: string[]): Promise<string>;
   reorderPlaylist(playlistUri: string, orderedTrackUids: string[]): Promise<TrackWithMixData[]>;
   addTracksToPlaylist(

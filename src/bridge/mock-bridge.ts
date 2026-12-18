@@ -12,6 +12,7 @@ import type {
   PlaylistSummary,
   SavedTransition,
   SearchTrackResult,
+  TrackStructure,
   TrackWithMixData,
   TransitionCandidate,
 } from '../types.js';
@@ -214,6 +215,41 @@ export class MockSpotifyBridge implements SpotifyBridge {
       canEdit: p.canEdit,
       tracks: p.tracks.map((t) => ({ ...t })),
     };
+  }
+
+  async getTrackStructures(trackUris: string[]): Promise<Map<string, TrackStructure>> {
+    const map = new Map<string, TrackStructure>();
+    for (const uri of new Set(trackUris)) {
+      const t = this.trackLookup.get(uri);
+      const bpm = t?.bpm ?? 124;
+      const durMs = t?.durationMs ?? 210_000;
+      const barMs = (60_000 / bpm) * 4;
+      const count = Math.max(16, Math.floor(durMs / barMs));
+      const bars = [];
+      for (let b = 0; b < count; b++) {
+        const isIntro = b < 8;
+        const isChorus = (b >= 8 && b < 24) || (b >= 32 && b < 48);
+        const low = isIntro ? 14 : isChorus ? 56 : 38;
+        const mid = isIntro ? 25 : isChorus ? 62 : 45;
+        const high = isIntro ? 18 : isChorus ? 48 : 34;
+        bars.push({
+          barIndex: b,
+          startMs: Math.round(b * barMs),
+          endMs: Math.round((b + 1) * barMs),
+          low,
+          mid,
+          high,
+          energy: Number((low * 1.4 + mid + high * 0.8).toFixed(1)),
+        });
+      }
+      map.set(uri, {
+        uri,
+        exactBpm: bpm,
+        camelotKey: t?.camelotKey ?? '8A',
+        bars,
+      });
+    }
+    return map;
   }
 
   async clonePlaylist(sourceUri: string, newName: string, orderedTrackUris?: string[]): Promise<string> {

@@ -11,6 +11,7 @@ import type {
   PlaylistSummary,
   SavedTransition,
   SearchTrackResult,
+  TrackStructure,
   TrackWithMixData,
   TransitionCandidate,
 } from '../types.js';
@@ -1251,6 +1252,93 @@ export class LiveCdpSpotifyBridge implements SpotifyBridge {
         camelotKey: asCamelotCode(t.camelotKey),
       })),
     };
+  }
+
+  async getTrackStructures(trackUris: string[]): Promise<Map<string, TrackStructure>> {
+    const uniqueUris = [...new Set(trackUris.filter((u) => u.startsWith('spotify:track:')))];
+    if (uniqueUris.length === 0) return new Map();
+
+    const rawList = await this.cdp.evaluate<
+      Array<{
+        uri: string;
+        exactBpm: number | null;
+        camelotKey: string | null;
+        bars: Array<{
+          barIndex: number;
+          startMs: number;
+          endMs: number;
+          low: number;
+          mid: number;
+          high: number;
+          energy: number;
+        }>;
+      }>,
+      { uris: string[] }
+    >(
+      `
+      ${RESOLVE_SPOTIFY_RUNTIME_SNIPPET}
+      const { MetadataExtensions } = getSpotifyRuntime();
+      if (!MetadataExtensions || typeof MetadataExtensions.fetch !== 'function') {
+        return [];
+      }
+      const out = [];
+      for (let i = 0; i < input.uris.length; i += 30) {
+        const batch = input.uris.slice(i, i + 30);
+        const resp = await MetadataExtensions.fetch(...batch.map((u) => [u, 217, 222, 237]));
+        for (const u of batch) {
+          const d = resp?.[u] || {};
+          const rawBpm = d[222]?.bpm;
+          const exactBpm = typeof rawBpm === 'number' && Number.isFinite(rawBpm) && rawBpm > 0 ? rawBpm : null;
+          const camelotKey = d[222]?.key?.camelotKey?.value ?? null;
+          const beats = d[217]?.beats ?? [];
+          const dbs = beats.filter((b) => b.value === 1);
+          const wf = d[237];
+          const winMs = wf?.sampleWindowSizeMs || 20;
+          const bars = [];
+          if (dbs.length > 2) {
+            for (let bIdx = 0; bIdx < dbs.length - 1; bIdx++) {
+              const startMs = Math.round(dbs[bIdx].time * 1000);
+              const endMs = Math.round(dbs[bIdx + 1].time * 1000);
+              let low = 0, mid = 0, high = 0;
+              if (wf?.lows?.length) {
+                const s0 = Math.max(0, Math.floor(startMs / winMs));
+                const s1 = Math.min(wf.lows.length, Math.ceil(endMs / winMs));
+                const n = Math.max(1, s1 - s0);
+                for (let s = s0; s < s1; s++) {
+                  low += wf.lows[s];
+                  mid += wf.mids[s];
+                  high += wf.highs[s];
+                }
+                low /= n; mid /= n; high /= n;
+              }
+              bars.push({
+                barIndex: bIdx,
+                startMs,
+                endMs,
+                low: Number(low.toFixed(1)),
+                mid: Number(mid.toFixed(1)),
+                high: Number(high.toFixed(1)),
+                energy: Number((low * 1.4 + mid + high * 0.8).toFixed(1)),
+              });
+            }
+          }
+          out.push({ uri: u, exactBpm, camelotKey, bars });
+        }
+      }
+      return out;
+      `,
+      { uris: uniqueUris },
+      45_000,
+    );
+
+    const map = new Map<string, TrackStructure>();
+    for (const item of rawList ?? []) {
+      map.set(item.uri, {
+        ...item,
+        camelotKey: asCamelotCode(item.camelotKey),
+      });
+    }
+    return map;
   }
 
   async clonePlaylist(sourceUri: string, newName: string, orderedTrackUris?: string[]): Promise<string> {
