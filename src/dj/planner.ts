@@ -98,6 +98,7 @@ export function resolveBarPreference(style: TransitionStyle, preferredBars?: 16 
     case 'tight_drop':
       return 4;
     case 'insane_club':
+    case 'quick_mix':
       return 4;
     case 'auto':
     default:

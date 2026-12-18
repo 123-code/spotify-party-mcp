@@ -32,11 +32,30 @@ export interface SearchTrackResult {
   camelotKey: CamelotCode | null;
 }
 
+export interface BarEnergy {
+  barIndex: number;
+  startMs: number;
+  endMs: number;
+  low: number;
+  mid: number;
+  high: number;
+  energy: number;
+}
+
+export interface TrackStructure {
+  uri: string;
+  exactBpm: number | null;
+  camelotKey: CamelotCode | null;
+  bars: BarEnergy[];
+}
+
 export interface Overlap {
   startAMs?: number;
   startBMs?: number;
   durationMs?: number;
   durationBars?: number;
+  speedA?: number;
+  speedB?: number;
   isBeatmatched?: boolean;
 }
 
@@ -112,6 +131,7 @@ export type TransitionStyle =
   | 'balanced'
   | 'tight_drop'
   | 'insane_club'
+  | 'quick_mix'
   | 'custom_bars';
 export type BarPreference = 16 | 8 | 4 | 2 | 'auto';
 
