@@ -10,6 +10,7 @@ import {
   resolveBarPreference,
   selectCandidatePairsToFetch,
 } from '../dj/planner.js';
+import { buildQuickMixTransitions } from '../dj/quick-mix.js';
 import type {
   DjEffectName,
   EnergyArc,
@@ -47,9 +48,9 @@ const EnergyArcSchema = z
   );
 
 const TransitionStyleSchema = z
-  .enum(['auto', 'smooth_blend', 'balanced', 'tight_drop', 'insane_club', 'custom_bars'])
+  .enum(['auto', 'smooth_blend', 'balanced', 'tight_drop', 'insane_club', 'quick_mix', 'custom_bars'])
   .describe(
-    'Transition pacing & FX style: "insane_club" (fast 2/4-bar cuts with Echo-Out #20, Reverb-Wash #21 & Resonant Filter Drops #18/#19), "tight_drop" (4-bar energetic drops), "balanced" (8-bar club blends), "smooth_blend" (16-bar long blends), "auto", or "custom_bars".',
+    'Transition pacing & FX style: "quick_mix" (REAL CLUB DJ QUICK-MIX — transitions only! Skips boring intros, plays ~55-75s of each song\'s best hook/chorus, and beatmatches mid-song directly into the next anthem\'s drop using Spotify\'s waveform + beat grid!), "insane_club" (4-bar end-of-song cuts with Echo/Reverb/Filter FX), "tight_drop" (4-bar), "balanced" (8-bar), "smooth_blend" (16-bar), "auto", or "custom_bars".',
   );
 
 const FxAutopilotSchema = z
@@ -208,8 +209,19 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           .union([z.literal(16), z.literal(8), z.literal(4), z.literal(2)])
           .optional()
           .describe('Explicit bar length when transition_style is "custom_bars" (16, 8, 4, or 2 bars).'),
+        target_track_play_sec: z
+          .number()
+          .int()
+          .min(40)
+          .max(150)
+          .default(64)
+          .describe('Target audible seconds per track in "quick_mix" mode before mixing out mid-song (default: 64s).'),
+        start_track_query: z
+          .string()
+          .optional()
+          .describe('Optional song title to force as Track #1 opener (e.g. "Gasolina").'),
         fx_autopilot: FxAutopilotSchema.default('off').describe(
-          'Optional autonomous mid-song beat-synced DJ FX engine ("off", "club", "hype", or "insane").',
+          'Optional autonomous mid-song DJ FX engine (default "off" — keep "off" for pure transitions-only club quick-mix!).',
         ),
         clone_playlist: z
           .boolean()
@@ -265,10 +277,17 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
 
         const candidatesMap = await bridge.getTransitionCandidates(candidatePairs);
 
+        const pinnedStartUid = args.start_track_query
+          ? sourceDetails.tracks.find((t) =>
+              t.name.toLowerCase().includes(args.start_track_query!.trim().toLowerCase()),
+            )?.uid
+          : undefined;
+
         const plan = planPartySet(sourceDetails.tracks, candidatesMap, {
           energyArc: args.energy_arc as EnergyArc,
           transitionStyle: args.transition_style as TransitionStyle,
           preferredBars: args.preferred_bars,
+          startTrackUid: pinnedStartUid,
         });
 
         const missingPairs = plan.pairs
@@ -310,6 +329,7 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           );
         }
 
+        const isQuickMix = args.transition_style === 'quick_mix';
         const insaneClub = args.transition_style === 'insane_club';
         const barPref = resolveBarPreference(args.transition_style as TransitionStyle, args.preferred_bars);
         const programmedTransitions: Array<{
@@ -320,47 +340,85 @@ export function createSpotifyPartyMcpServer(bridge: SpotifyBridge): McpServer {
           toBpm: number | null;
           fromKey: string | null;
           toKey: string | null;
+          cueOut: string | null;
+          cueIn: string | null;
+          audiblePlaySec?: number;
           bars: number | null;
           overlapSec: number | null;
           beatmatched: boolean;
           preset: string | null;
         }> = [];
 
-        for (let i = 0; i < activeTracks.length - 1; i++) {
-          const rowA = activeTracks[i];
-          const rowB = activeTracks[i + 1];
-          const candidates = candidatesMap.get(pairKey(rowA.uri, rowB.uri)) ?? [];
-          const picked = pickTransitionCandidate(candidates, barPref, insaneClub);
-          const bpmDelta = rowA.bpm !== null && rowB.bpm !== null ? rowB.bpm - rowA.bpm : null;
-
-          let savedPresetLabel: string | null = null;
-          if (picked && args.transition_style !== 'auto') {
-            const overridePresetId = insaneClub
-              ? pickInsaneClubPresetId(i, bpmDelta, Boolean(picked.overlap.isBeatmatched))
-              : undefined;
-            const saved = await bridge.saveCustomTransition(activeUri, rowA, rowB, picked, {
-              presetRank: 0,
-              overridePresetId,
-            });
-            savedPresetLabel =
-              saved.preset?.label ?? labelForPresetId(saved.preset?.id);
-          } else if (picked) {
-            savedPresetLabel = labelForPresetId(picked.rankedPresets?.[0]?.preset?.id);
-          }
-
-          programmedTransitions.push({
-            index: i + 1,
-            from: `${rowA.name} — ${rowA.artists.join(', ')}`,
-            to: `${rowB.name} — ${rowB.artists.join(', ')}`,
-            fromBpm: rowA.bpm,
-            toBpm: rowB.bpm,
-            fromKey: rowA.camelotKey,
-            toKey: rowB.camelotKey,
-            bars: picked?.overlap.durationBars ?? null,
-            overlapSec: picked?.overlap.durationMs ? Number((picked.overlap.durationMs / 1000).toFixed(1)) : null,
-            beatmatched: Boolean(picked?.overlap.isBeatmatched),
-            preset: savedPresetLabel,
+        if (isQuickMix) {
+          const structures = await bridge.getTrackStructures(activeTracks.map((t) => t.uri));
+          const quickEntries = buildQuickMixTransitions(activeTracks, structures, {
+            targetTrackPlaySec: args.target_track_play_sec,
+            defaultBars: args.preferred_bars === 8 ? 8 : 4,
           });
+          for (let i = 0; i < quickEntries.length; i++) {
+            const entry = quickEntries[i];
+            const saved = await bridge.saveCustomTransition(activeUri, entry.from, entry.to, entry.candidate, {
+              presetRank: 0,
+              overridePresetId: entry.presetId,
+            });
+            programmedTransitions.push({
+              index: i + 1,
+              from: `${entry.from.name} — ${entry.from.artists.join(', ')}`,
+              to: `${entry.to.name} — ${entry.to.artists.join(', ')}`,
+              fromBpm: entry.from.bpm,
+              toBpm: entry.to.bpm,
+              fromKey: entry.from.camelotKey,
+              toKey: entry.to.camelotKey,
+              cueOut: formatDuration(entry.fromExitMs),
+              cueIn: formatDuration(entry.toEntryMs),
+              audiblePlaySec: entry.audiblePlaySec,
+              bars: entry.candidate.overlap.durationBars ?? null,
+              overlapSec: entry.candidate.overlap.durationMs
+                ? Number((entry.candidate.overlap.durationMs / 1000).toFixed(1))
+                : null,
+              beatmatched: Boolean(entry.candidate.overlap.isBeatmatched),
+              preset: saved.preset?.label ?? labelForPresetId(entry.presetId),
+            });
+          }
+        } else {
+          for (let i = 0; i < activeTracks.length - 1; i++) {
+            const rowA = activeTracks[i];
+            const rowB = activeTracks[i + 1];
+            const candidates = candidatesMap.get(pairKey(rowA.uri, rowB.uri)) ?? [];
+            const picked = pickTransitionCandidate(candidates, barPref, insaneClub);
+            const bpmDelta = rowA.bpm !== null && rowB.bpm !== null ? rowB.bpm - rowA.bpm : null;
+
+            let savedPresetLabel: string | null = null;
+            if (picked && args.transition_style !== 'auto') {
+              const overridePresetId = insaneClub
+                ? pickInsaneClubPresetId(i, bpmDelta, Boolean(picked.overlap.isBeatmatched))
+                : undefined;
+              const saved = await bridge.saveCustomTransition(activeUri, rowA, rowB, picked, {
+                presetRank: 0,
+                overridePresetId,
+              });
+              savedPresetLabel =
+                saved.preset?.label ?? labelForPresetId(saved.preset?.id);
+            } else if (picked) {
+              savedPresetLabel = labelForPresetId(picked.rankedPresets?.[0]?.preset?.id);
+            }
+
+            programmedTransitions.push({
+              index: i + 1,
+              from: `${rowA.name} — ${rowA.artists.join(', ')}`,
+              to: `${rowB.name} — ${rowB.artists.join(', ')}`,
+              fromBpm: rowA.bpm,
+              toBpm: rowB.bpm,
+              fromKey: rowA.camelotKey,
+              toKey: rowB.camelotKey,
+              cueOut: picked?.overlap.startAMs !== undefined ? formatDuration(picked.overlap.startAMs) : null,
+              cueIn: picked?.overlap.startBMs !== undefined ? formatDuration(picked.overlap.startBMs) : null,
+              bars: picked?.overlap.durationBars ?? null,
+              overlapSec: picked?.overlap.durationMs ? Number((picked.overlap.durationMs / 1000).toFixed(1)) : null,
+              beatmatched: Boolean(picked?.overlap.isBeatmatched),
+              preset: savedPresetLabel,
+            });
+          }
         }
 
         const stats = await bridge.getMixStats(activeUri);
