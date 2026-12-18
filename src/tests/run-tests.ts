@@ -7,6 +7,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { MockSpotifyBridge } from '../bridge/mock-bridge.js';
 import { describeHarmonicRelationship, harmonicCost } from '../dj/camelot.js';
 import { planPartySet, selectCandidatePairsToFetch } from '../dj/planner.js';
+import { buildQuickMixTransitions } from '../dj/quick-mix.js';
 import { startStreamableHttpServer } from '../mcp/http-transport.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -55,7 +56,16 @@ async function testCamelotAndPlanner(): Promise<void> {
     'Locked prefix tracks must remain unchanged during live steering',
   );
 
-  console.log('✓ Unit tests passed: Camelot wheel + DJ energy-arc planner + live-steering lock');
+  // Verify quick_mix cuts mid-song (~60s per track) instead of waiting for full 3-4 min outro
+  const structures = await bridge.getTrackStructures(buildPlan.orderedTracks.map((t) => t.uri));
+  const qm = buildQuickMixTransitions(buildPlan.orderedTracks, structures, { targetTrackPlaySec: 60 });
+  assert.equal(qm.length, buildPlan.orderedTracks.length - 1);
+  for (const entry of qm) {
+    assert.ok(entry.audiblePlaySec >= 35 && entry.audiblePlaySec <= 95, `Unexpected quick-mix play length: ${entry.audiblePlaySec}s`);
+    assert.ok(entry.fromExitMs < entry.from.durationMs - 25_000, 'Quick-mix must exit mid-song, well before track outro');
+  }
+
+  console.log('✓ Unit tests passed: Camelot wheel + DJ energy-arc planner + mid-song quick_mix planner');
 }
 
 async function testStdioMcpEndToEnd(): Promise<void> {
@@ -122,6 +132,26 @@ async function testStdioMcpEndToEnd(): Promise<void> {
     const summary = started.summary as { totalTracks: number; customTransitionsSaved: number };
     assert.equal(summary.totalTracks, 10);
     assert.equal(summary.customTransitionsSaved, 9);
+
+    // 3b. Test quick_mix mid-song club mode (transitions only!)
+    const quickMixed = parseToolJson(
+      await client.callTool({
+        name: 'start_party',
+        arguments: {
+          playlist_query: 'Rooftop Sunset',
+          energy_arc: 'build',
+          transition_style: 'quick_mix',
+          target_track_play_sec: 55,
+          fx_autopilot: 'off',
+          clone_playlist: true,
+          autoplay: false,
+        },
+      }),
+    );
+    assert.equal(quickMixed.status, 'party_ready');
+    const qmTransitions = quickMixed.transitions as Array<{ audiblePlaySec?: number; cueOut?: string }>;
+    assert.ok(qmTransitions.length >= 4);
+    assert.ok(qmTransitions.every((t) => typeof t.audiblePlaySec === 'number' && t.audiblePlaySec <= 90));
 
     // 4. Inspect now playing
     const nowPlaying = parseToolJson(await client.callTool({ name: 'get_now_playing', arguments: {} }));
